@@ -301,11 +301,21 @@ fn about_section<'a>(
             rows.push(value_row("Left bud serial", copyable(info.left_serial_number.clone())));
             rows.push(value_row("Right bud serial", copyable(info.right_serial_number.clone())));
             rows.push(value_row("Firmware", text(info.version1.clone()).size(14).into()));
+            if !info.version2.is_empty() && info.version2 != info.version1 {
+                rows.push(value_row("Additional version", text(info.version2.clone()).size(14).into()));
+            }
             rows.push(value_row("Build", text(info.version3.clone()).size(14).into()));
+            if !info.hardware_revision.is_empty() {
+                rows.push(value_row("Hardware revision", text(info.hardware_revision.clone()).size(14).into()));
+            }
+            if !info.updater_identifier.is_empty() {
+                rows.push(value_row("Updater identifier", copyable(info.updater_identifier.clone())));
+            }
         }
         Some(_) => error!("Expected AirPodsInformation for device {}", mac),
         None => {}
     }
+    rows.push(value_row("Bluetooth address", copyable(mac.to_string())));
 
     let mut body = column![];
     let count = rows.len();
@@ -324,7 +334,7 @@ fn about_section<'a>(
     column![
         header,
         card(body),
-        text("Click a serial number to copy it.").size(12).style(muted_text),
+        text("Click a highlighted value to copy it.").size(12).style(muted_text),
     ]
     .spacing(8)
     .into()
