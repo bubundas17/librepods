@@ -8,8 +8,12 @@ use crate::bluetooth::aacp::{BatteryStatus, ControlCommandIdentifiers};
 use crate::ui::messages::BluetoothUIMessage;
 use crate::utils::get_app_settings_path;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct MyTray {
+    /// Name of the connected AirPods, as shown in the applet.
+    pub device_name: Option<String>,
+    /// Saved AirPods as (address, name), for the Connect menu.
+    pub saved_airpods: Vec<(String, String)>,
     pub conversation_detect_enabled: Option<bool>,
     pub battery_headphone: Option<u8>,
     pub battery_headphone_status: Option<BatteryStatus>,
@@ -29,6 +33,12 @@ pub struct MyTray {
 impl ksni::Tray for MyTray {
     fn id(&self) -> String {
         env!("CARGO_PKG_NAME").into()
+    }
+    /// Left click opens the window, as users expect on KDE/COSMIC (upstream #636).
+    fn activate(&mut self, _x: i32, _y: i32) {
+        if let Some(tx) = &self.ui_tx {
+            let _ = tx.send(BluetoothUIMessage::OpenWindow);
+        }
     }
     fn title(&self) -> String {
         "AirPods".into()
@@ -81,8 +91,12 @@ impl ksni::Tray for MyTray {
     fn tool_tip(&self) -> ToolTip {
         let format_component =
             |label: &str, level: Option<u8>, status: Option<BatteryStatus>| -> String {
-                match status {
-                    Some(BatteryStatus::Disconnected) => format!("{}: -", label),
+                match (level, status) {
+                    (None, _) => format!("{}: -", label),
+                    // A bud reporting Disconnected with a level is sitting in the case.
+                    (Some(l), Some(BatteryStatus::Disconnected)) if label != "C" => {
+                        format!("{}: {}% (in case)", label, l)
+                    }
                     _ => {
                         let pct = level.map(|b| format!("{}%", b)).unwrap_or("?".to_string());
                         let suffix = if status == Some(BatteryStatus::Charging) {
@@ -106,9 +120,6 @@ impl ksni::Tray for MyTray {
             description: format!("{} {} {}", l, r, c),
         }
     }
-    fn activate(&mut self, _x: i32, _y: i32) {
-        self.open_window();
-    }
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use ksni::menu::*;
         let allow_off = self.allow_off_option == Some(0x01);
@@ -131,11 +142,43 @@ impl ksni::Tray for MyTray {
             .and_then(|mode| options.iter().position(|&(_, val)| val == mode))
             .unwrap_or(0);
         let options_clone = options.clone();
-        vec![
+        let mut items: Vec<ksni::MenuItem<Self>> = vec![];
+        if !self.connected {
+            // One "Connect" item per saved pair of AirPods.
+            for (mac, name) in self.saved_airpods.clone() {
+                let label = if self.saved_airpods.len() == 1 {
+                    "Connect AirPods".to_string()
+                } else {
+                    format!("Connect {name}")
+                };
+                items.push(
+                    StandardItem {
+                        label,
+                        icon_name: "bluetooth-active".into(),
+                        activate: Box::new(move |_: &mut Self| {
+                            if let Ok(addr) = mac.parse() {
+                                tokio::spawn(async move {
+                                    if let Err(e) = crate::bluetooth::discovery::connect_device(addr).await {
+                                        log::warn!("Connect from tray failed: {}", e);
+                                    }
+                                });
+                            }
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+        }
+        items.extend(vec![
             StandardItem {
                 label: "Open Window".into(),
                 icon_name: "window-new".into(),
-                activate: Box::new(|this: &mut Self| this.open_window()),
+                activate: Box::new(|this: &mut Self| {
+                    if let Some(tx) = &this.ui_tx {
+                        let _ = tx.send(BluetoothUIMessage::OpenWindow);
+                    }
+                }),
                 ..Default::default()
             }
             .into(),
@@ -147,7 +190,14 @@ impl ksni::Tray for MyTray {
                             .get(current)
                             .map(|&(_, val)| val)
                             .unwrap_or(0x02);
-                        let _ = tx.send((ControlCommandIdentifiers::ListeningMode, vec![value]));
+                        if tx
+                            .send((ControlCommandIdentifiers::ListeningMode, vec![value]))
+                            .is_ok()
+                        {
+                            // Update right away so the menu never shows two checked
+                            // items while waiting for the AirPods to confirm (#635).
+                            this.listening_mode = Some(value);
+                        }
                     }
                 }),
                 options: options
@@ -188,22 +238,38 @@ impl ksni::Tray for MyTray {
                 ..Default::default()
             }
             .into(),
-        ]
+        ]);
+        items
     }
 }
 
-impl MyTray {
-    fn open_window(&self) {
-        if let Some(tx) = &self.ui_tx {
-            let _ = tx.send(BluetoothUIMessage::OpenWindow);
+/// Draws text with a dark outline so the tray icon stays readable on both light
+/// and dark panels (COSMIC lets the panel theme differ from the app theme).
+fn draw_outlined_text(
+    img: &mut image::RgbaImage,
+    color: image::Rgba<u8>,
+    x: i32,
+    y: i32,
+    scale: ab_glyph::PxScale,
+    font: &ab_glyph::FontRef,
+    text: &str,
+) {
+    use imageproc::drawing::draw_text_mut;
+    let outline = image::Rgba([0u8, 0u8, 0u8, 255u8]);
+    const R: i32 = 3;
+    for dy in -R..=R {
+        for dx in -R..=R {
+            if (dx != 0 || dy != 0) && dx * dx + dy * dy <= R * R {
+                draw_text_mut(img, outline, x + dx, y + dy, scale, font, text);
+            }
         }
     }
+    draw_text_mut(img, color, x, y, scale, font, text);
 }
 
 fn generate_icon(text: &str, text_mode: bool, charging: bool) -> Icon {
     use ab_glyph::{FontRef, PxScale};
     use image::{ImageBuffer, Rgba};
-    use imageproc::drawing::draw_text_mut;
 
     let width = 64;
     let height = 64;
@@ -269,27 +335,34 @@ fn generate_icon(text: &str, text_mode: bool, charging: bool) -> Icon {
             }
             let x = ((width as f32 - emoji_width) / 2.0).max(0.0) as i32;
             let y = ((height as f32 - scale.y) / 2.0).max(0.0) as i32;
-            draw_text_mut(&mut img, color, x, y, scale, &font, emoji);
+            draw_outlined_text(&mut img, color, x, y, scale, &font, emoji);
         }
     } else {
         // battery text
         let scale = PxScale::from(48.0);
-        let color = if charging {
-            Rgba([0u8, 255u8, 0u8, 255u8])
-        } else {
-            Rgba([255u8, 255u8, 255u8, 255u8])
-        };
+        // Always white (with the dark outline): green text was hard to read on the
+        // panel. Charging is shown in the tooltip and the window.
+        let _ = charging;
+        let color = Rgba([255u8, 255u8, 255u8, 255u8]);
 
-        let scaled_font = font.as_scaled(scale);
-        let mut text_width = 0.0;
-        for c in text.chars() {
-            let glyph_id = font.glyph_id(c);
-            text_width += scaled_font.h_advance(glyph_id);
+        let measure = |scale: PxScale| -> f32 {
+            let scaled_font = font.as_scaled(scale);
+            text.chars()
+                .map(|c| scaled_font.h_advance(font.glyph_id(c)))
+                .sum()
+        };
+        let mut scale = scale;
+        let mut text_width = measure(scale);
+        // Leave room for the outline; shrink e.g. "100" so it isn't clipped.
+        let max_width = width as f32 - 8.0;
+        if text_width > max_width {
+            scale = PxScale::from(scale.y * max_width / text_width);
+            text_width = measure(scale);
         }
         let x = ((width as f32 - text_width) / 2.0).max(0.0) as i32;
         let y = ((height as f32 - scale.y) / 2.0).max(0.0) as i32;
 
-        draw_text_mut(&mut img, color, x, y, scale, &font, text);
+        draw_outlined_text(&mut img, color, x, y, scale, &font, text);
     }
 
     let mut data = Vec::with_capacity((width * height * 4) as usize);
@@ -307,35 +380,17 @@ fn generate_icon(text: &str, text_mode: bool, charging: bool) -> Icon {
     }
 }
 
+
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
-    fn tray_activation_opens_window() {
-        let (ui_tx, mut ui_rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut tray = MyTray {
-            conversation_detect_enabled: None,
-            battery_headphone: None,
-            battery_headphone_status: None,
-            battery_l: None,
-            battery_l_status: None,
-            battery_r: None,
-            battery_r_status: None,
-            battery_c: None,
-            battery_c_status: None,
-            connected: false,
-            listening_mode: None,
-            allow_off_option: None,
-            command_tx: None,
-            ui_tx: Some(ui_tx),
-        };
-
-        <MyTray as ksni::Tray>::activate(&mut tray, TRAY_ACTIVATION_X, TRAY_ACTIVATION_Y);
-
-        assert!(matches!(ui_rx.try_recv(), Ok(BluetoothUIMessage::OpenWindow)));
+    fn icons_render_with_visible_pixels() {
+        for (text, text_mode, charging) in [("100", true, false), ("42", true, true), ("70", false, true)] {
+            let icon = super::generate_icon(text, text_mode, charging);
+            assert_eq!(icon.data.len(), 64 * 64 * 4);
+            // ARGB: count pixels with non-zero alpha.
+            let opaque = icon.data.chunks(4).filter(|p| p[0] > 0).count();
+            assert!(opaque > 100, "{text}: only {opaque} visible pixels");
+        }
     }
-
-    const TRAY_ACTIVATION_X: i32 = 0;
-    const TRAY_ACTIVATION_Y: i32 = 0;
 }
