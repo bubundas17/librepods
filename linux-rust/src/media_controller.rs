@@ -21,6 +21,22 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::task::AbortHandle;
 
+async fn retry_card_lookup<F, Fut>(mut lookup: F, attempts: usize, delay: Duration) -> Option<u32>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<u32>>,
+{
+    for attempt in 0..attempts {
+        if let Some(index) = lookup().await {
+            return Some(index);
+        }
+        if attempt + 1 < attempts {
+            tokio::time::sleep(delay).await;
+        }
+    }
+    None
+}
+
 // Reconnecting AirPods creates a fresh MediaController. Keep the listener task
 // outside the controller so the replacement can stop its predecessor by MAC.
 static PLAYBACK_LISTENERS: LazyLock<StdMutex<HashMap<String, AbortHandle>>> =
@@ -334,15 +350,20 @@ impl MediaController {
         // stale as soon as the AirPods drop and come back -- and a stale index
         // makes every check below fail against a nonexistent card. Resolve it
         // fresh by MAC each time instead.
-        match self.get_audio_device_index(&mac).await {
-            Some(idx) => {
-                self.state.lock().await.device_index = Some(idx);
-            }
-            None => {
-                warn!("Could not get device index. Cannot activate A2DP profile.");
-                return;
-            }
-        }
+        let card_index = retry_card_lookup(
+            || self.get_audio_device_index(&mac),
+            10,
+            Duration::from_millis(500),
+        )
+        .await;
+        let Some(card_index) = card_index else {
+            warn!(
+                "Bluetooth audio card did not appear for {}; cannot activate A2DP",
+                mac
+            );
+            return;
+        };
+        self.state.lock().await.device_index = Some(card_index);
 
         let mut a2dp_available = self.is_a2dp_profile_available().await;
         if !a2dp_available {
@@ -668,15 +689,21 @@ impl MediaController {
                 if let Some(device_string) = card.proplist.get_str("device.string")
                     && device_string.contains(&mac_clone)
                 {
-                    info!("Found audio device index for MAC {}: {}", mac_clone, card.index);
+                    info!(
+                        "Found audio device index for MAC {}: {}",
+                        mac_clone, card.index
+                    );
                     return Some(card.index);
                 }
             }
-            error!("No matching Bluetooth card found for MAC address: {}", mac_clone);
+            debug!(
+                "No matching Bluetooth card found for MAC address: {}",
+                mac_clone
+            );
             None
         })
-            .await
-            .unwrap_or(None)
+        .await
+        .unwrap_or(None)
     }
 
     pub async fn deactivate_a2dp_profile(&self) {
@@ -1128,6 +1155,36 @@ async fn get_sink_name_by_mac(mac: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn card_lookup_retries_until_card_appears_and_stops_at_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        let found = retry_card_lookup(
+            || async {
+                let attempt = calls.fetch_add(1, Ordering::SeqCst);
+                (attempt == 2).then_some(42)
+            },
+            5,
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(found, Some(42));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        calls.store(0, Ordering::SeqCst);
+        let missing = retry_card_lookup(
+            || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                None
+            },
+            5,
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(missing, None);
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+    }
 
     #[tokio::test]
     async fn playback_listener_replacement_is_scoped_to_device() {
