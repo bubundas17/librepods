@@ -43,6 +43,9 @@ options when the AirPods report support for them.
 
 ## High-resolution AirPods microphone
 
+✅ **Verified on AirPods Pro 3 with PipeWire.** I tested recording through the
+high-resolution microphone while stereo playback stayed active.
+
 Enable **AirPods high-resolution microphone** in Settings and choose the input
 with the same name as the connected AirPods. The input is available while
 LibrePods is running and starts the AirPods microphone only when an application
