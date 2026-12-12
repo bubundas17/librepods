@@ -3,6 +3,8 @@
 This is my personal fork of [LibrePods](https://github.com/librepods-org/librepods).
 Feel free to use and modify it under the [AGPL-3.0 license](../LICENSE).
 
+[Compare feature availability and defaults with official LibrePods](../README.md#feature-availability)
+
 ![Audio overview with sample battery levels and listening modes](screenshots/audio.png)
 
 ## Build and install

@@ -4,20 +4,67 @@ This is my personal fork of [LibrePods](https://github.com/librepods-org/librepo
 
 My changes focus on the [Rust desktop app](linux-rust/README.md). Thanks to the original LibrePods team and contributors for making this possible.
 
-[Build and install](linux-rust/README.md#build-and-install) · [Microphone setup](linux-rust/README.md#high-resolution-airpods-microphone) · [Hearing and transparency](linux-rust/README.md#hearing-and-transparency-controls)
+[Feature availability](#feature-availability) · [Build and install](linux-rust/README.md#build-and-install) · [Microphone setup](linux-rust/README.md#high-resolution-airpods-microphone) · [Hearing and transparency](linux-rust/README.md#hearing-and-transparency-controls)
 
 ![LibrePods Audio tab in dark mode with earbud and case battery levels, noise control modes, Conversation Awareness and Personalized Volume](linux-rust/screenshots/audio.png)
 
 ## What's new in this fork
 
-- **Redesigned desktop app.** Switch between Audio, Controls, and Hearing without scrolling through every setting. The interface adapts to narrow windows and follows your desktop's light or dark theme. The launcher and tray have new icons.
-- **Stem controls.** Press once to play or pause, twice for the next track, or three times for the previous track. Choose which listening modes to cycle through when you press and hold.
-- **High-resolution microphone.** Select the input named after your AirPods while keeping stereo playback. Options include automatic gain, pausing Conversation Awareness during recording, and reconnecting audio if one earbud goes silent afterward. This work builds on [LibrePods PR #655](https://github.com/librepods-org/librepods/pull/655).
-- **Accessibility and listening controls.** Adjust press speed, hold duration, swipe length, tone volume, and Adaptive Audio strength. Available controls depend on your model and firmware.
-- **Hearing and transparency.** Adjust eight transparency bands per ear, link new edits across both ears, and apply or revert changes. The app also exposes Loud Sound Reduction, Conversation Boost, and Hearing Aid adjustments for an existing profile.
-- **Optional Apple Vendor ID spoofing.** Change how the computer identifies itself to Bluetooth devices from Settings. This affects all Bluetooth devices and restarts Bluetooth.
+- **Desktop controls.** Use the redesigned sidebar, launcher and battery tray icon. A single press now toggles playback alongside the existing double and triple press actions.
+- **High-resolution microphone.** Select the input named after your AirPods and keep stereo playback while recording. This builds on [LibrePods PR #655](https://github.com/librepods-org/librepods/pull/655).
+- **Device settings.** Adjust press timing, swipe length, tone volume and Adaptive Audio strength. Customize transparency separately for each ear.
+- **Bluetooth settings.** Apple Vendor ID spoofing is available in the app. Changing it restarts Bluetooth and affects all devices on the computer.
+
+## Feature availability
+
+This compares the [official LibrePods Linux Rust app](https://github.com/librepods-org/librepods/tree/672e65ad36eebf21ff1c1a508066f9197ee56d17/linux-rust) with this fork. The Android column follows the [official feature list](https://github.com/librepods-org/librepods/blob/89356c08cea3db0b6b54792d9329d09a87cc85fa/README.md#feature-availability). The [Android stem actions](https://github.com/librepods-org/librepods/blob/89356c08cea3db0b6b54792d9329d09a87cc85fa/android/app/src/main/java/me/kavishdevar/librepods/data/StemAction.kt#L33) are listed separately in the source.
+
+**Available** means the app provides the feature on supported devices. **Optional** means you must turn it on. **Conditional** means access depends on firmware, Bluetooth identity, or an existing hearing profile. **Unconfirmed** means support has not been verified.
+
+| Feature | Official Linux | This Linux fork | Official Android |
+| --- | --- | --- | --- |
+| Listening modes, ear detection, battery levels and renaming | Available | Available | Available |
+| Automatic connection to paired AirPods | Available | Available | Available |
+| Conversation Awareness and Personalized Volume | Available | Available | Available |
+| Allow Off listening mode | Available | Available | Available |
+| Single press to play or pause through LibrePods | Desktop handles it | **Optional** | Available |
+| Double press for next track, triple press for previous | Optional | Optional | Available |
+| Choose which listening modes a long press cycles through | No | **Available** | Available |
+| Press speed, hold duration, volume swipe and one-ear noise cancellation | No | **Available** | Available |
+| Microphone side and pause when falling asleep | No | **Available** | Available |
+| Loud Sound Reduction | No | **Conditional** | Conditional |
+| Custom Transparency, Conversation Boost and per-ear adjustments | No | **Conditional** | Conditional |
+| Hearing Aid and audiogram adjustments | No | **Conditional** | Conditional |
+| Apple Vendor ID spoofing | Manual BlueZ configuration | **Optional in Settings** | Conditional |
+| Two-device Bluetooth multipoint | Conditional | Unconfirmed | Conditional |
+| High-resolution microphone with stereo playback | [Experimental PR](https://github.com/librepods-org/librepods/pull/655) | **Optional, experimental** | Experimental recorder |
+| Head gestures for calls | No | No | Available |
+| Heart rate monitoring | No | No | Experimental |
+| Head-tracked spatial audio and Find My | Unconfirmed | No | Unconfirmed |
+
+The older [Qt app and hearing script](https://github.com/librepods-org/librepods/blob/89356c08cea3db0b6b54792d9329d09a87cc85fa/linux/README.md#hearing-aid) are separate from the Rust app. This fork puts the hearing controls in the desktop window. The [official Rust stem handler](https://github.com/librepods-org/librepods/blob/672e65ad36eebf21ff1c1a508066f9197ee56d17/linux-rust/src/devices/airpods.rs#L353) already handles track skipping.
+
+### What’s enabled on my Linux setup
+
+These are the settings I use with AirPods Pro 3 and PipeWire. Installing the fork keeps your existing preferences.
+
+| Setting | Fresh install | My setup |
+| --- | --- | --- |
+| AirPods press controls | Off | On |
+| Prefer AAC for music | Off | On |
+| High-resolution microphone | Off | On |
+| Automatic microphone gain | On when using the high-resolution mic | On |
+| Restore both earbuds after recording | On when using the high-resolution mic | On |
+| Pause Conversation Awareness during recording | Off | Off |
+| Low battery notifications | On | On |
+| Apple Vendor ID spoofing | Uses the existing BlueZ configuration | On |
+| Hearing Aid | Uses the existing AirPods setting | Off, unenrolled |
+
+See [microphone setup](linux-rust/README.md#high-resolution-airpods-microphone) for PipeWire requirements. If the AirPods refuse a settings request, see [Hearing and Transparency](linux-rust/README.md#hearing-and-transparency-controls). Opening that tab reads settings. It does not enable Hearing Aid.
 
 ## Screenshots
+
+The desktop app has three tabs. **Audio** shows battery levels and listening modes. **Controls** groups gestures and accessibility settings. **Hearing** includes an eight-band transparency equalizer with separate left and right controls, linked edits, and Apply and Revert buttons. The layout adapts to narrow windows and follows the desktop theme.
 
 | [Controls](linux-rust/screenshots/controls.png) | [Hearing](linux-rust/screenshots/hearing.png) |
 | --- | --- |
