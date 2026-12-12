@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio::time::{Duration, sleep};
-use crate::utils::get_app_settings_path;
 
 pub struct AirPodsDevice {
     pub mac_address: Address,
@@ -85,28 +84,14 @@ impl AirPodsDevice {
             error!("Failed to request proximity keys: {}", e);
         }
 
-        let app_settings_path = get_app_settings_path();
-        let settings = std::fs::read_to_string(&app_settings_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
-        let stem_control = settings
-            .clone()
-            .and_then(|v| v.get("stem_control").cloned())
-            .and_then(|s| serde_json::from_value(s).ok())
-            .unwrap_or(false);
-
-        if stem_control {
-            // Enable stem press detection (double and triple tap)
-            // StemConfig bitmask for the control command: single=0x01, double=0x02, triple=0x04, long=0x08
-            // We want double and triple: 0x02 | 0x04 = 0x06
-            // Note: these bitmask values differ from the StemPressType event enum values (0x05–0x08)
-            info!("Enabling stem press detection for double and triple tap");
-            if let Err(e) = aacp_manager
-                .send_control_command(ControlCommandIdentifiers::StemConfig, &[0x06])
-                .await
-            {
-                error!("Failed to enable stem press detection: {}", e);
-            }
+        // Ask the AirPods to report these presses to the app, or restore their
+        // normal AVRCP handling when the setting is off. Long press stays native.
+        let stem_mask = if crate::utils::load_stem_control() { 0x07 } else { 0x00 };
+        if let Err(e) = aacp_manager
+            .send_control_command(ControlCommandIdentifiers::StemConfig, &[stem_mask])
+            .await
+        {
+            error!("Failed to configure stem press detection: {}", e);
         }
 
         let session = bluer::Session::new()
@@ -365,9 +350,12 @@ impl AirPodsDevice {
                             "Received Stem Press: {:?} on {:?}",
                             press_type, bud_type
                         );
-                        if stem_control {
+                        if crate::utils::load_stem_control() {
                             let controller = mc_clone.lock().await;
                             match press_type {
+                                StemPressType::SinglePress => {
+                                    controller.toggle_playback().await;
+                                }
                                 StemPressType::DoublePress => {
                                     info!("Double press detected, skipping to next track");
                                     controller.next_track().await;

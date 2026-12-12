@@ -269,7 +269,7 @@ pub async fn serve(
                     }
                     Command::Quit => {
                         log::info!("Quit requested via IPC.");
-                        std::process::exit(0);
+                        crate::shutdown::request();
                     }
                     Command::Connect(addr) => {
                         match addr.or_else(crate::bluetooth::discovery::saved_airpods_address) {

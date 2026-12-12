@@ -5,13 +5,14 @@ use bluer::{
     Address, AddressType, Error, Result,
     l2cap::{SeqPacket, Socket, SocketAddr},
 };
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
 use serde_json;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep};
 
@@ -19,6 +20,8 @@ const PSM: u16 = 0x1001;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
 const HEADER_BYTES: [u8; 4] = [0x04, 0x00, 0x04, 0x00];
+const AACP_START_AUDIO: [u8; 19] = [0x04, 0x00, 0x04, 0x00, 0x58, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x01, 0x82, 0x00, 0x00, 0x00, 0x04, 0x96, 0x00];
+const AACP_STOP_AUDIO: [u8; 12] = [0x04, 0x00, 0x04, 0x00, 0x58, 0x00, 0x00, 0x00, 0x02, 0x00, 0x03, 0x01];
 
 pub mod opcodes {
     pub const SET_FEATURE_FLAGS: u8 = 0x4D;
@@ -83,6 +86,7 @@ pub enum ControlCommandIdentifiers {
     StemConfig = 0x39,
     SleepDetectionConfig = 0x35,
     AllowAutoConnect = 0x36,
+    PpeToggleConfig = 0x37,
     EarDetectionConfig = 0x0A,
     AutomaticConnectionConfig = 0x20,
     OwnsConnection = 0x06,
@@ -123,6 +127,7 @@ impl ControlCommandIdentifiers {
             0x39 => Some(Self::StemConfig),
             0x35 => Some(Self::SleepDetectionConfig),
             0x36 => Some(Self::AllowAutoConnect),
+            0x37 => Some(Self::PpeToggleConfig),
             0x0A => Some(Self::EarDetectionConfig),
             0x20 => Some(Self::AutomaticConnectionConfig),
             0x06 => Some(Self::OwnsConnection),
@@ -166,6 +171,7 @@ impl std::fmt::Display for ControlCommandIdentifiers {
             ControlCommandIdentifiers::StemConfig => "Stem Config",
             ControlCommandIdentifiers::SleepDetectionConfig => "Sleep Detection Config",
             ControlCommandIdentifiers::AllowAutoConnect => "Allow Auto Connect",
+            ControlCommandIdentifiers::PpeToggleConfig => "Workplace Use",
             ControlCommandIdentifiers::EarDetectionConfig => "Ear Detection Config",
             ControlCommandIdentifiers::AutomaticConnectionConfig => "Automatic Connection Config",
             ControlCommandIdentifiers::OwnsConnection => "Owns Connection",
@@ -341,6 +347,7 @@ pub struct AACPManagerState {
     event_tx: Option<mpsc::UnboundedSender<AACPEvent>>,
     pub devices: HashMap<String, DeviceData>,
     pub airpods_mac: Option<Address>,
+    audio_tx: Option<mpsc::Sender<Vec<u8>>>,
 }
 
 impl AACPManagerState {
@@ -364,6 +371,7 @@ impl AACPManagerState {
             event_tx: None,
             devices,
             airpods_mac: None,
+            audio_tx: None,
         }
     }
 }
@@ -372,6 +380,11 @@ impl AACPManagerState {
 pub struct AACPManager {
     pub state: Arc<Mutex<AACPManagerState>>,
     tasks: Arc<Mutex<JoinSet<()>>>,
+    hires_enabled: Arc<AtomicBool>,
+    hires_mic: Arc<Mutex<Option<crate::audio::hires_mic::HiResMic>>>,
+    hires_wake: Arc<Notify>,
+    mic_status: crate::audio::hires_mic::MicStatus,
+    runtime: tokio::runtime::Handle,
 }
 
 impl AACPManager {
@@ -379,8 +392,87 @@ impl AACPManager {
         AACPManager {
             state: Arc::new(Mutex::new(AACPManagerState::new())),
             tasks: Arc::new(Mutex::new(JoinSet::new())),
+            hires_enabled: Arc::new(AtomicBool::new(crate::utils::load_hires_setting("hires_mic_enabled", false))),
+            hires_mic: Arc::new(Mutex::new(None)),
+            hires_wake: Arc::new(Notify::new()),
+            mic_status: crate::audio::hires_mic::MicStatus::new(),
+            runtime: tokio::runtime::Handle::current(),
         }
     }
+
+    pub fn runtime(&self) -> &tokio::runtime::Handle { &self.runtime }
+    pub fn hires_wake(&self) -> Arc<Notify> { self.hires_wake.clone() }
+    pub fn hires_mic_enabled(&self) -> bool { self.hires_enabled.load(Ordering::Relaxed) }
+    pub fn mic_active(&self) -> bool { self.mic_status.active() }
+    pub fn mic_has_audio(&self) -> bool { self.mic_status.has_audio() }
+    pub fn mic_level(&self) -> f32 { self.mic_status.level() }
+    pub fn mic_app(&self) -> Option<String> { self.mic_status.app() }
+    pub fn hires_mic_armed(&self) -> bool {
+        self.hires_mic.try_lock().ok().is_some_and(|mic| mic.as_ref().is_some_and(|m| m.is_running()))
+    }
+
+    pub async fn set_hires_mic_enabled(&self, enabled: bool) -> std::result::Result<(), String> {
+        self.hires_enabled.store(enabled, Ordering::Relaxed);
+        self.hires_wake.notify_one();
+        if !enabled { self.disarm_hires_mic().await; }
+        if enabled && let Err(error) = self.arm_hires_mic().await {
+            self.hires_enabled.store(false, Ordering::Relaxed);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub async fn arm_hires_mic(&self) -> std::result::Result<(), String> {
+        if !self.hires_mic_enabled() { return Ok(()); }
+        let mut guard = self.hires_mic.lock().await;
+        if guard.as_ref().is_some_and(|m| m.is_running()) { return Ok(()); }
+        let state = self.state.lock().await;
+        let addr = state.airpods_mac.map(|a| a.to_string());
+        let connected = state.sender.is_some();
+        drop(state);
+        let Some(addr) = addr.filter(|_| connected) else { return Err("AirPods are not connected.".into()); };
+        let policy_addr = addr.clone();
+        tokio::task::spawn_blocking(move || crate::audio::wireplumber::install(&policy_addr)).await
+            .map_err(|e| e.to_string())??;
+        match crate::audio::hires_mic::HiResMic::start(self, addr, self.mic_status.clone()).await {
+            Some(mic) => { *guard = Some(mic); Ok(()) }
+            None => Err("Could not create the PipeWire microphone. Check that pipewire-pulse is running.".into()),
+        }
+    }
+
+    pub async fn disarm_hires_mic(&self) {
+        let mic = self.hires_mic.lock().await.take();
+        if let Some(mic) = mic { mic.stop().await; }
+    }
+
+    pub async fn conversation_detection_enabled(&self) -> bool {
+        self.state.lock().await.control_command_status_list.iter()
+            .find(|s| s.identifier == ControlCommandIdentifiers::ConversationDetectConfig)
+            .is_some_and(|s| s.value.first() == Some(&1))
+    }
+
+    pub async fn set_conversation_detection(&self, enabled: bool) {
+        let value = if enabled { 1 } else { 2 };
+        if let Err(e) = self.send_control_command(ControlCommandIdentifiers::ConversationDetectConfig, &[value]).await {
+            warn!("Could not update conversation awareness: {e}");
+            return;
+        }
+        let mut state = self.state.lock().await;
+        let status = ControlCommandStatus { identifier: ControlCommandIdentifiers::ConversationDetectConfig, value: vec![value] };
+        if let Some(existing) = state.control_command_status_list.iter_mut().find(|s| s.identifier == status.identifier) {
+            *existing = status.clone();
+        } else { state.control_command_status_list.push(status.clone()); }
+        if let Some(tx) = &state.event_tx { let _ = tx.send(AACPEvent::ControlCommand(status)); }
+    }
+
+    pub async fn take_audio_channel(&self) -> mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = mpsc::channel(256);
+        self.state.lock().await.audio_tx = Some(tx);
+        rx
+    }
+    pub async fn clear_audio_channel(&self) { self.state.lock().await.audio_tx = None; }
+    pub async fn send_start_audio(&self) -> Result<()> { self.send_packet(&AACP_START_AUDIO).await }
+    pub async fn send_stop_audio(&self) -> Result<()> { self.send_packet(&AACP_STOP_AUDIO).await }
 
     pub async fn connect(&mut self, addr: Address) {
         info!("AACPManager connecting to {} on PSM {:#06X}...", addr, PSM);
@@ -1191,7 +1283,8 @@ impl AACPManager {
 }
 
 async fn recv_thread(manager: AACPManager, sp: Arc<SeqPacket>) {
-    let mut buf = vec![0u8; 1024];
+    let mut buf = vec![0u8; 4096];
+    if let Err(e) = manager.arm_hires_mic().await { warn!("Could not enable hi-res microphone: {e}"); }
     loop {
         match sp.recv(&mut buf).await {
             Ok(0) => {
@@ -1200,6 +1293,12 @@ async fn recv_thread(manager: AACPManager, sp: Arc<SeqPacket>) {
             }
             Ok(n) => {
                 let data = &buf[..n];
+                if crate::bluetooth::aacp_audio::is_audio(data) {
+                    manager.mic_status.mark_sdu();
+                    let tx = manager.state.lock().await.audio_tx.clone();
+                    if let Some(tx) = tx { let _ = tx.try_send(data.to_vec()); }
+                    continue;
+                }
                 if data.get(4) == Some(&opcodes::PROXIMITY_KEYS_RSP) {
                     // Contains the IRK and encryption key; never log them (upstream #897).
                     debug!("Received {} bytes: <proximity keys redacted>", n);
@@ -1221,8 +1320,11 @@ async fn recv_thread(manager: AACPManager, sp: Arc<SeqPacket>) {
             }
         }
     }
-    let mut state = manager.state.lock().await;
-    state.sender = None;
+    {
+        let mut state = manager.state.lock().await;
+        state.sender = None;
+    }
+    manager.disarm_hires_mic().await;
 }
 
 async fn send_thread(mut rx: mpsc::Receiver<Vec<u8>>, sp: Arc<SeqPacket>) {
@@ -1497,13 +1599,15 @@ mod packet_tests {
     #[tokio::test]
     async fn stem_press_event() {
         let (m, mut rx) = manager_with_events().await;
-        m.receive_packet(&packet(0x19, &[0x00, 0x06, 0x02])).await;
-        match rx.try_recv().unwrap() {
-            AACPEvent::StemPress(press, bud) => {
-                assert_eq!(press, StemPressType::DoublePress);
-                assert_eq!(bud, StemPressBudType::Right);
+        for (code, expected) in [(0x05, StemPressType::SinglePress), (0x06, StemPressType::DoublePress), (0x07, StemPressType::TriplePress)] {
+            m.receive_packet(&packet(0x19, &[0x00, code, 0x02])).await;
+            match rx.try_recv().unwrap() {
+                AACPEvent::StemPress(press, bud) => {
+                    assert_eq!(press, expected);
+                    assert_eq!(bud, StemPressBudType::Right);
+                }
+                other => panic!("unexpected event {other:?}"),
             }
-            other => panic!("unexpected event {other:?}"),
         }
         m.receive_packet(&packet(0x19, &[0x00, 0x42, 0x02])).await; // invalid press type
         assert!(rx.try_recv().is_err());

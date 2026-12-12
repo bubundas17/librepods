@@ -68,13 +68,10 @@ impl ksni::Tray for MyTray {
                 // }
             }
             let min_battery = levels.iter().min().copied();
-            if let Some(b) = min_battery {
-                format!("{}", b)
-            } else {
-                "?".to_string()
-            }
+            if let Some(b) = min_battery { format!("{}", b) } else { "?".to_string() }
         };
-        let any_bud_charging = matches!(self.battery_l_status, Some(BatteryStatus::Charging))
+        let any_bud_charging = self.battery_headphone_status == Some(BatteryStatus::Charging)
+            || matches!(self.battery_l_status, Some(BatteryStatus::Charging))
             || matches!(self.battery_r_status, Some(BatteryStatus::Charging));
         let app_settings_path = get_app_settings_path();
         let settings = std::fs::read_to_string(&app_settings_path)
@@ -99,11 +96,8 @@ impl ksni::Tray for MyTray {
                     }
                     _ => {
                         let pct = level.map(|b| format!("{}%", b)).unwrap_or("?".to_string());
-                        let suffix = if status == Some(BatteryStatus::Charging) {
-                            "⚡"
-                        } else {
-                            ""
-                        };
+                        let suffix =
+                            if status == Some(BatteryStatus::Charging) { " (charging)" } else { "" };
                         format!("{}: {}{}", label, pct, suffix)
                     }
                 }
@@ -124,18 +118,9 @@ impl ksni::Tray for MyTray {
         use ksni::menu::*;
         let allow_off = self.allow_off_option == Some(0x01);
         let options = if allow_off {
-            vec![
-                ("Off", 0x01),
-                ("Noise Cancellation", 0x02),
-                ("Transparency", 0x03),
-                ("Adaptive", 0x04),
-            ]
+            vec![("Off", 0x01), ("Noise Cancellation", 0x02), ("Transparency", 0x03), ("Adaptive", 0x04)]
         } else {
-            vec![
-                ("Noise Cancellation", 0x02),
-                ("Transparency", 0x03),
-                ("Adaptive", 0x04),
-            ]
+            vec![("Noise Cancellation", 0x02), ("Transparency", 0x03), ("Adaptive", 0x04)]
         };
         let selected = self
             .listening_mode
@@ -158,7 +143,9 @@ impl ksni::Tray for MyTray {
                         activate: Box::new(move |_: &mut Self| {
                             if let Ok(addr) = mac.parse() {
                                 tokio::spawn(async move {
-                                    if let Err(e) = crate::bluetooth::discovery::connect_device(addr).await {
+                                    if let Err(e) =
+                                        crate::bluetooth::discovery::connect_device(addr).await
+                                    {
                                         log::warn!("Connect from tray failed: {}", e);
                                     }
                                 });
@@ -186,14 +173,8 @@ impl ksni::Tray for MyTray {
                 selected,
                 select: Box::new(move |this: &mut Self, current| {
                     if let Some(tx) = &this.command_tx {
-                        let value = options_clone
-                            .get(current)
-                            .map(|&(_, val)| val)
-                            .unwrap_or(0x02);
-                        if tx
-                            .send((ControlCommandIdentifiers::ListeningMode, vec![value]))
-                            .is_ok()
-                        {
+                        let value = options_clone.get(current).map(|&(_, val)| val).unwrap_or(0x02);
+                        if tx.send((ControlCommandIdentifiers::ListeningMode, vec![value])).is_ok() {
                             // Update right away so the menu never shows two checked
                             // items while waiting for the AirPods to confirm (#635).
                             this.listening_mode = Some(value);
@@ -202,10 +183,7 @@ impl ksni::Tray for MyTray {
                 }),
                 options: options
                     .into_iter()
-                    .map(|(label, _)| RadioItem {
-                        label: label.into(),
-                        ..Default::default()
-                    })
+                    .map(|(label, _)| RadioItem { label: label.into(), ..Default::default() })
                     .collect(),
                 ..Default::default()
             }
@@ -221,10 +199,8 @@ impl ksni::Tray for MyTray {
                     {
                         let new_state = !is_enabled;
                         let value = if !new_state { 0x02 } else { 0x01 };
-                        let _ = tx.send((
-                            ControlCommandIdentifiers::ConversationDetectConfig,
-                            vec![value],
-                        ));
+                        let _ =
+                            tx.send((ControlCommandIdentifiers::ConversationDetectConfig, vec![value]));
                         this.conversation_detect_enabled = Some(new_state);
                     }
                 }),
@@ -234,7 +210,7 @@ impl ksni::Tray for MyTray {
             StandardItem {
                 label: "Exit".into(),
                 icon_name: "application-exit".into(),
-                activate: Box::new(|_| std::process::exit(0)),
+                activate: Box::new(|_| crate::shutdown::request()),
                 ..Default::default()
             }
             .into(),
@@ -268,7 +244,6 @@ fn draw_outlined_text(
 }
 
 fn generate_icon(text: &str, text_mode: bool, charging: bool) -> Icon {
-    use ab_glyph::{FontRef, PxScale};
     use image::{ImageBuffer, Rgba};
 
     let width = 64;
@@ -276,93 +251,16 @@ fn generate_icon(text: &str, text_mode: bool, charging: bool) -> Icon {
 
     let mut img = ImageBuffer::from_fn(width, height, |_, _| Rgba([0u8, 0u8, 0u8, 0u8]));
 
-    let font_data = include_bytes!("../../assets/font/DejaVuSans.ttf");
-    let font = match FontRef::try_from_slice(font_data) {
-        Ok(f) => f,
-        Err(_) => {
-            return Icon {
-                width: width as i32,
-                height: height as i32,
-                data: vec![0u8; (width * height * 4) as usize],
-            };
-        }
-    };
-    if !text_mode {
-        let percentage = text.parse::<f32>().unwrap_or(0.0) / 100.0;
-
-        let center_x = width as f32 / 2.0;
-        let center_y = height as f32 / 2.0;
-        let inner_radius = 22.0;
-        let outer_radius = 28.0;
-
-        // ring background
-        for y in 0..height {
-            for x in 0..width {
-                let dx = x as f32 - center_x;
-                let dy = y as f32 - center_y;
-                let dist = (dx * dx + dy * dy).sqrt();
-                if dist > inner_radius && dist <= outer_radius {
-                    img.put_pixel(x, y, Rgba([128u8, 128u8, 128u8, 255u8]));
-                }
-            }
-        }
-
-        // ring
-        for y in 0..height {
-            for x in 0..width {
-                let dx = x as f32 - center_x;
-                let dy = y as f32 - center_y;
-                let dist = (dx * dx + dy * dy).sqrt();
-                if dist > inner_radius && dist <= outer_radius {
-                    let angle = dy.atan2(dx);
-                    let angle_from_top =
-                        (angle + std::f32::consts::PI / 2.0).rem_euclid(2.0 * std::f32::consts::PI);
-                    if angle_from_top <= percentage * 2.0 * std::f32::consts::PI {
-                        img.put_pixel(x, y, Rgba([0u8, 255u8, 0u8, 255u8]));
-                    }
-                }
-            }
-        }
-        if charging {
-            let emoji = "⚡";
-            let scale = PxScale::from(48.0);
-            let color = Rgba([0u8, 255u8, 0u8, 255u8]);
-            let scaled_font = font.as_scaled(scale);
-            let mut emoji_width = 0.0;
-            for c in emoji.chars() {
-                let glyph_id = font.glyph_id(c);
-                emoji_width += scaled_font.h_advance(glyph_id);
-            }
-            let x = ((width as f32 - emoji_width) / 2.0).max(0.0) as i32;
-            let y = ((height as f32 - scale.y) / 2.0).max(0.0) as i32;
-            draw_outlined_text(&mut img, color, x, y, scale, &font, emoji);
+    if let Ok(level) = text.parse::<u8>() {
+        if !text_mode {
+            draw_battery(&mut img, level, charging);
+        } else {
+            draw_percentage(&mut img, text);
         }
     } else {
-        // battery text
-        let scale = PxScale::from(48.0);
-        // Always white (with the dark outline): green text was hard to read on the
-        // panel. Charging is shown in the tooltip and the window.
-        let _ = charging;
-        let color = Rgba([255u8, 255u8, 255u8, 255u8]);
-
-        let measure = |scale: PxScale| -> f32 {
-            let scaled_font = font.as_scaled(scale);
-            text.chars()
-                .map(|c| scaled_font.h_advance(font.glyph_id(c)))
-                .sum()
-        };
-        let mut scale = scale;
-        let mut text_width = measure(scale);
-        // Leave room for the outline; shrink e.g. "100" so it isn't clipped.
-        let max_width = width as f32 - 8.0;
-        if text_width > max_width {
-            scale = PxScale::from(scale.y * max_width / text_width);
-            text_width = measure(scale);
-        }
-        let x = ((width as f32 - text_width) / 2.0).max(0.0) as i32;
-        let y = ((height as f32 - scale.y) / 2.0).max(0.0) as i32;
-
-        draw_outlined_text(&mut img, color, x, y, scale, &font, text);
+        img = image::load_from_memory(include_bytes!("../../assets/icons/tray.png"))
+            .expect("embedded tray logo")
+            .into_rgba8();
     }
 
     let mut data = Vec::with_capacity((width * height * 4) as usize);
@@ -373,19 +271,84 @@ fn generate_icon(text: &str, text_mode: bool, charging: bool) -> Icon {
         data.push(pixel[2]);
     }
 
-    Icon {
-        width: width as i32,
-        height: height as i32,
-        data,
-    }
+    Icon { width: width as i32, height: height as i32, data }
 }
 
+fn draw_battery(img: &mut image::RgbaImage, level: u8, charging: bool) {
+    use image::Rgba;
+    use std::f32::consts::TAU;
+
+    let accent = match level {
+        0..=10 if !charging => [255, 100, 102],
+        11..=20 if !charging => [255, 191, 71],
+        _ => [65, 234, 184],
+    };
+    let end = TAU * level.min(100) as f32 / 100.0;
+    for (x, y, pixel) in img.enumerate_pixels_mut() {
+        let dx = x as f32 - 31.5;
+        let dy = y as f32 - 31.5;
+        let radius = dx.hypot(dy);
+        let angle = dx.atan2(-dy).rem_euclid(TAU);
+        let rgb = if (22.0..30.0).contains(&radius) {
+            if angle < end { accent } else { [106, 127, 149] }
+        } else {
+            [14, 37, 61]
+        };
+        *pixel = Rgba([rgb[0], rgb[1], rgb[2], (255.0 * (32.0 - radius).clamp(0.0, 1.0)) as u8]);
+    }
+    let mask = if charging {
+        include_bytes!("../../assets/icons/charge.png").as_slice()
+    } else {
+        include_bytes!("../../assets/icons/earbuds.png").as_slice()
+    };
+    let mut mark = image::load_from_memory(mask).expect("embedded tray symbol").into_rgba8();
+    for pixel in mark.pixels_mut() {
+        *pixel = Rgba([255, 255, 255, pixel[3]]);
+    }
+    image::imageops::overlay(img, &mark, 14, 14);
+}
+
+fn draw_percentage(img: &mut image::RgbaImage, text: &str) {
+    use ab_glyph::{FontRef, PxScale};
+    use image::Rgba;
+    let (width, height) = img.dimensions();
+    let font = FontRef::try_from_slice(include_bytes!("../../assets/font/DejaVuSans.ttf"))
+        .expect("embedded tray font");
+    // battery text
+    let scale = PxScale::from(48.0);
+    // Always white (with the dark outline): green text was hard to read on the
+    // panel. Charging is shown in the tooltip and the window.
+    let color = Rgba([255u8, 255u8, 255u8, 255u8]);
+
+    let measure = |scale: PxScale| -> f32 {
+        let scaled_font = font.as_scaled(scale);
+        text.chars().map(|c| scaled_font.h_advance(font.glyph_id(c))).sum()
+    };
+    let mut scale = scale;
+    let mut text_width = measure(scale);
+    // Leave room for the outline; shrink e.g. "100" so it isn't clipped.
+    let max_width = width as f32 - 8.0;
+    if text_width > max_width {
+        scale = PxScale::from(scale.y * max_width / text_width);
+        text_width = measure(scale);
+    }
+    let x = ((width as f32 - text_width) / 2.0).max(0.0) as i32;
+    let y = ((height as f32 - scale.y) / 2.0).max(0.0) as i32;
+
+    draw_outlined_text(img, color, x, y, scale, &font, text);
+}
 
 #[cfg(test)]
 mod tests {
     #[test]
     fn icons_render_with_visible_pixels() {
-        for (text, text_mode, charging) in [("100", true, false), ("42", true, true), ("70", false, true)] {
+        for (text, text_mode, charging) in [
+            ("100", true, false),
+            ("42", true, true),
+            ("70", false, true),
+            ("50", false, false),
+            ("?", true, false),
+        ] {
             let icon = super::generate_icon(text, text_mode, charging);
             assert_eq!(icon.data.len(), 64 * 64 * 4);
             // ARGB: count pixels with non-zero alpha.

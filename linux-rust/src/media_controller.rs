@@ -47,6 +47,7 @@ struct MediaControllerState {
     connected_device_mac: String,
     local_mac: String,
     is_playing: bool,
+    last_playing_service: Option<String>,
     paused_by_app_services: Vec<String>,
     device_index: Option<u32>,
     cached_a2dp_profile: String,
@@ -67,6 +68,7 @@ impl MediaControllerState {
             connected_device_mac: String::new(),
             local_mac: String::new(),
             is_playing: false,
+            last_playing_service: None,
             paused_by_app_services: Vec::new(),
             device_index: None,
             cached_a2dp_profile: String::new(),
@@ -138,13 +140,17 @@ impl MediaController {
         loop {
             tokio::time::sleep(Duration::from_millis(500)).await;
 
-            let is_playing = tokio::task::spawn_blocking(|| Self::check_if_playing())
+            let playing_service = tokio::task::spawn_blocking(|| Self::playing_service())
                 .await
-                .unwrap_or(false);
+                .unwrap_or(None);
+            let is_playing = playing_service.is_some();
 
             let mut state = self.state.lock().await;
             let was_playing = state.is_playing;
             state.is_playing = is_playing;
+            if playing_service.is_some() {
+                state.last_playing_service = playing_service;
+            }
             let local_mac = state.local_mac.clone();
             drop(state);
 
@@ -199,12 +205,12 @@ impl MediaController {
         }
     }
 
-    fn check_if_playing() -> bool {
+    fn playing_service() -> Option<String> {
         let conn = match Connection::new_session() {
             Ok(c) => c,
-            Err(_) => return false,
+            Err(_) => return None,
         };
-        Self::list_mpris_services(&conn).iter().any(|service| {
+        Self::list_mpris_services(&conn).into_iter().find(|service| {
             let proxy = conn.with_proxy(service, "/org/mpris/MediaPlayer2", Duration::from_secs(5));
             proxy
                 .get::<String>("org.mpris.MediaPlayer2.Player", "PlaybackStatus")
@@ -568,6 +574,10 @@ impl MediaController {
         self.mpris_command("Next").await;
     }
 
+    pub async fn toggle_playback(&self) {
+        self.mpris_command("PlayPause").await;
+    }
+
     pub async fn previous_track(&self) {
         info!("Going to previous track");
         self.mpris_command("Previous").await;
@@ -885,15 +895,15 @@ impl MediaController {
     }
 
     async fn mpris_command(&self, command: &'static str) {
-        tokio::task::spawn_blocking(move || {
+        let last_playing = self.state.lock().await.last_playing_service.clone();
+        let selected = tokio::task::spawn_blocking(move || {
             let conn = match Connection::new_session() {
                 Ok(c) => c,
-                Err(_) => return,
+                Err(_) => return None,
             };
 
             let services = Self::list_mpris_services(&conn);
-            let mut playing = None;
-            let mut fallback = None;
+            let mut players = Vec::new();
 
             for service in &services {
                 let proxy =
@@ -901,16 +911,11 @@ impl MediaController {
                 if let Ok(status) =
                     proxy.get::<String>("org.mpris.MediaPlayer2.Player", "PlaybackStatus")
                 {
-                    if status == "Playing" && playing.is_none() {
-                        playing = Some(service);
-                    }
-                }
-                if fallback.is_none() {
-                    fallback = Some(service);
+                    players.push((service.clone(), status));
                 }
             }
 
-            if let Some(service) = playing.or(fallback) {
+            if let Some(service) = select_media_player(&players, last_playing.as_deref()) {
                 let proxy =
                     conn.with_proxy(service, "/org/mpris/MediaPlayer2", Duration::from_secs(5));
                 if proxy
@@ -922,13 +927,18 @@ impl MediaController {
                     .is_ok()
                 {
                     info!("Sent {} to: {}", command, service);
+                    return Some(service.to_string());
                 } else {
                     debug!("Failed to send {} to: {}", command, service);
                 }
             }
+            None
         })
             .await
-            .unwrap();
+            .unwrap_or(None);
+        if let Some(service) = selected {
+            self.state.lock().await.last_playing_service = Some(service);
+        }
     }
 
     async fn restore_volume_if_needed(&self, sink: &str) {
@@ -972,6 +982,13 @@ impl MediaController {
             })
             .collect()
     }
+}
+
+fn select_media_player<'a>(players: &'a [(String, String)], last: Option<&str>) -> Option<&'a str> {
+    players.iter().find(|(_, status)| status == "Playing")
+        .or_else(|| players.iter().find(|(name, status)| Some(name.as_str()) == last && status == "Paused"))
+        .or_else(|| players.iter().find(|(_, status)| status == "Paused"))
+        .map(|(name, _)| name.as_str())
 }
 
 // --- PulseAudio helpers ---
@@ -1154,7 +1171,7 @@ pub fn silent_call_profiles() -> Vec<String> {
 /// but the card dropped to A2DP (the other side heard silence), and applies the
 /// "Call audio" preference once at the start of each call. One instance for the
 /// whole app, so it doesn't pile up across reconnects.
-pub async fn call_audio_watcher() {
+pub async fn call_audio_watcher(managers: Arc<tokio::sync::RwLock<HashMap<String, crate::bluetooth::managers::DeviceManagers>>>) {
     let mut sessions: std::collections::HashMap<String, CallSession> = Default::default();
     let mut macs: Vec<String> = vec![];
     let mut last_preference = crate::utils::load_call_audio();
@@ -1194,6 +1211,14 @@ pub async fn call_audio_watcher() {
 
         sessions.retain(|mac, _| cards.iter().any(|c| &c.0 == mac));
         for (mac, index, active, available, mic_in_use) in cards {
+            // A high-resolution microphone belonging to this particular pair
+            // needs A2DP; the legacy call repair must not override it.
+            let high_res = managers.read().await.get(&mac).and_then(|m| m.get_aacp())
+                .is_some_and(|m| m.hires_mic_enabled() && m.hires_mic_armed());
+            if high_res {
+                sessions.remove(&mac);
+                continue;
+            }
             let silent = SILENT_PROFILES.lock().ok().and_then(|m| m.get(&mac).cloned()).unwrap_or_default();
             let actions = sessions.entry(mac.clone()).or_default().tick(
                 Instant::now(), &active, &available, mic_in_use, preference, &silent,
@@ -1485,6 +1510,22 @@ async fn bluez_connect_a2dp(mac: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gesture_player_prefers_playing_then_last_paused() {
+        let players = vec![
+            ("browser".to_string(), "Paused".to_string()),
+            ("music".to_string(), "Playing".to_string()),
+        ];
+        assert_eq!(select_media_player(&players, Some("browser")), Some("music"));
+        let mut paused = players;
+        paused[1].1 = "Paused".to_string();
+        assert_eq!(select_media_player(&paused, Some("music")), Some("music"));
+        assert_eq!(select_media_player(&paused, Some("gone")), Some("browser"));
+        paused[0].1 = "Stopped".to_string();
+        paused[1].1 = "Stopped".to_string();
+        assert_eq!(select_media_player(&paused, Some("music")), None);
+    }
 
     #[tokio::test]
     async fn playback_listener_replacement_is_scoped_to_device() {

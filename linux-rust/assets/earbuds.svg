@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 300 180">
+ <defs>
+  <radialGradient id="body" cx=".38" cy=".23" r=".81">
+   <stop stop-color="white"/><stop offset=".48" stop-color="#fafbfe"/><stop offset=".8" stop-color="#d6dbe5"/><stop offset=".94" stop-color="#aeb5c2"/><stop offset="1" stop-color="#e6ebf3"/>
+  </radialGradient>
+  <linearGradient id="stem"><stop stop-color="#acb5c6"/><stop offset=".19" stop-color="#e3e8f2"/><stop offset=".46" stop-color="white"/><stop offset=".84" stop-color="#e5e9ef"/><stop offset="1" stop-color="#adb3be"/></linearGradient>
+  <radialGradient id="shadow"><stop stop-color="#0a132f" stop-opacity=".25"/><stop offset="1" stop-color="#0a132f" stop-opacity="0"/></radialGradient>
+  <linearGradient id="mesh" x2=".4" y2="1"><stop stop-color="#505560"/><stop offset="1" stop-color="#0a0d14"/></linearGradient>
+  <g id="bud">
+   <ellipse fill="url(#shadow)" cx="76" cy="163" rx="64" ry="8"/>
+   <g transform="rotate(16 80 82)">
+    <rect x="65" y="52" width="29" height="107" rx="13" fill="url(#stem)" stroke="#a4adbb" stroke-width=".6"/>
+    <path d="M66 149Q79 153 93 149" stroke="#8d939f" stroke-width="2" fill="none"/>
+    <path d="M66 148Q79 151 93 148" stroke="white" fill="none"/>
+    <path d="M65 106L94 85V113Q74 108 65 106" fill="#687487" opacity=".19"/>
+    <path d="M67 107C51 103 34 94 33 78C31 52 44 28 65 20C93 10 121 25 120 57C119 80 103 97 89 104Q79 110 67 107Z" stroke="#bfc6d0" stroke-width=".8" fill="url(#body)"/>
+    <path d="M52 38Q67 20 92 25" stroke="white" stroke-width="4" fill="none" stroke-linecap="round"/>
+    <rect x="69" y="37" width="32" height="12" rx="6" fill="url(#mesh)" transform="rotate(-12 85 43)"/>
+    <ellipse cx="105" cy="70" rx="5" ry="9" transform="rotate(25 105 70)" fill="#1b2029"/>
+    <path d="M46 50C62 60 65 91 54 101C37 108 15 91 16 69C16 55 28 46 46 50Z" fill="url(#body)" stroke="#b2baca"/>
+    <ellipse cx="29" cy="77" rx="8" ry="15" transform="rotate(-23 29 77)" fill="url(#mesh)"/>
+   </g>
+  </g>
+ </defs>
+ <use xlink:href="#bud"/><use xlink:href="#bud" transform="translate(300 0) scale(-1 1)"/>
+</svg>

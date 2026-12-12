@@ -60,6 +60,7 @@ pub struct AirPodsState {
     pub battery: Vec<BatteryInfo>,
     /// Per bud (primary first), as last reported by the AirPods.
     pub ear_status: Vec<crate::bluetooth::aacp::EarDetectionStatus>,
+    pub control_values: std::collections::HashMap<crate::bluetooth::aacp::ControlCommandIdentifiers, Vec<u8>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

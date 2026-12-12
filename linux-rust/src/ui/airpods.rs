@@ -2,9 +2,7 @@ use crate::bluetooth::aacp::{
     AACPManager, BatteryComponent, BatteryInfo, ControlCommandIdentifiers, EarDetectionStatus,
 };
 use crate::devices::enums::{AirPodsNoiseControlMode, AirPodsState, DeviceData, DeviceInformation};
-use crate::ui::components::{
-    self, battery_ring, card, chip, glyph, muted_text, section, segmented, setting_row, tile,
-};
+use crate::ui::components::{self, battery_ring, card, chip, muted_text, section, setting_row};
 use crate::ui::window::{AirPodsChange, Message};
 use iced::widget::{Space, button, column, container, row, text, text_input, toggler};
 use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
@@ -48,18 +46,29 @@ fn find(battery: &[BatteryInfo], c: BatteryComponent) -> Option<&BatteryInfo> {
     battery.iter().find(|b| b.component == c)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pane {
+    Audio,
+    Controls,
+    Hearing,
+}
+
+pub fn product(width: u32) -> iced::widget::Svg<'static> {
+    use iced::widget::svg;
+    svg(svg::Handle::from_memory(include_bytes!("../../assets/earbuds.svg").as_slice()))
+        .width(width)
+        .height(width * 3 / 5)
+}
+
 fn hero<'a>(
     state: &'a AirPodsState,
     last_case: Option<(BatteryInfo, String)>,
     compact: bool,
 ) -> Element<'a, Message> {
     let (ear, _) = ear_summary(&state.ear_status);
-    let status = if ear.is_empty() {
-        "Connected".to_string()
-    } else {
-        format!("Connected · {ear}")
-    };
-    let rings: Element<'a, Message> = if let Some(h) = find(&state.battery, BatteryComponent::Headphone) {
+    let status = if ear.is_empty() { "Connected".to_string() } else { format!("Connected · {ear}") };
+    let rings: Element<'a, Message> = if let Some(h) = find(&state.battery, BatteryComponent::Headphone)
+    {
         battery_ring("Battery", Some(h), None)
     } else {
         // The buds only know the case battery while they're in it or its lid is
@@ -79,69 +88,27 @@ fn hero<'a>(
         .spacing(16)
         .into()
     };
-    let icon = container(text(glyph::AIRPODS).size(44))
-        .center_x(84)
-        .center_y(84)
-        .style(|theme: &Theme| {
-            let p = theme.extended_palette();
-            iced::widget::container::Style::default()
-                .background(p.primary.base.color.scale_alpha(0.15))
-                .color(p.primary.base.color)
-                .border(Border::default().rounded(20))
-        });
+    let illustration: Element<'a, Message> =
+        if find(&state.battery, BatteryComponent::Headphone).is_some() {
+            components::glyph::icon(components::glyph::HEADPHONES, 72).into()
+        } else {
+            product(if compact { 144 } else { 184 }).into()
+        };
     let info = column![
-                text("AIRPODS")
-                    .size(11)
-                    .font(components::bold())
-                    .style(|theme: &Theme| text::Style {
-                        color: Some(theme.extended_palette().primary.base.color),
-                    }),
-                text(state.device_name.clone()).size(24).font(components::bold()),
-                // This page is only shown while the AirPods are connected.
-                chip(status, Some(Color::from_rgb8(0x2e, 0xc2, 0x7e))),
-            ]
-            .spacing(6)
-            .width(Length::Fill);
-    // Narrow windows: rings go under the name instead of beside it.
+        text(state.device_name.clone()).size(if compact { 22 } else { 27 }).align_x(Alignment::Center),
+        chip(status, Some(iced::color!(0x30c65e))),
+    ]
+    .spacing(7)
+    .align_x(Alignment::Center);
     let content: Element<'a, Message> = if compact {
-        column![
-            row![icon, info].spacing(16).align_y(Alignment::Center),
-            container(rings).center_x(Length::Fill),
-        ]
-        .spacing(16)
-        .into()
+        column![illustration, info, rings].spacing(12).align_x(Alignment::Center).into()
     } else {
-        row![icon, info, rings].spacing(20).align_y(Alignment::Center).into()
+        row![illustration, column![info, rings].spacing(17).align_x(Alignment::Center)]
+            .spacing(32)
+            .align_y(Alignment::Center)
+            .into()
     };
-    card(content).padding(20).into()
-}
-
-fn tiles<'a>(state: &'a AirPodsState, compact: bool) -> Element<'a, Message> {
-    let (ear, _) = ear_summary(&state.ear_status);
-    let tiles = [
-        tile("Noise control", mode_label(state.noise_control_mode).to_string()),
-        tile(
-            "Conversation awareness",
-            if state.conversation_awareness_enabled { "On" } else { "Off" }.to_string(),
-        ),
-        tile(
-            "Ear detection",
-            if ear.is_empty() { "–".to_string() } else { capitalize(&ear) },
-        ),
-    ];
-    if compact {
-        iced::widget::Column::with_children(tiles).spacing(8).into()
-    } else {
-        iced::widget::Row::with_children(tiles).spacing(12).into()
-    }
-}
-
-fn capitalize(s: &str) -> String {
-    let mut c = s.chars();
-    match c.next() {
-        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
-        None => String::new(),
-    }
+    container(content).center_x(Length::Fill).padding([4, 0]).into()
 }
 
 fn change<'a>(mac: &str, c: AirPodsChange) -> Message {
@@ -153,10 +120,31 @@ pub fn airpods_view<'a>(
     mac: &'a str,
     devices_list: &HashMap<String, DeviceData>,
     state: &'a AirPodsState,
+    pane: Pane,
     about_expanded: bool,
     last_case: Option<(BatteryInfo, String)>,
     compact: bool,
+    advanced: Option<&'a crate::ui::advanced::AdvancedUi>,
+    general_message: Option<&'a str>,
+    hearing_confirm: bool,
 ) -> Element<'a, Message> {
+    let padding = if compact { [8, 12] } else { [10, 28] };
+    if pane != Pane::Audio {
+        let hearing = pane == Pane::Hearing;
+        let mut page = column![].spacing(20);
+        if let Some(general) = crate::ui::general::view(mac, state, hearing_confirm, hearing) {
+            page = page.push(general);
+        } else if !hearing {
+            page = page.push(text("No additional controls reported by this device.").style(muted_text));
+        }
+        if let Some(message) = general_message {
+            page = page.push(text(message).size(13).style(muted_text));
+        }
+        if hearing {
+            page = page.push(crate::ui::advanced::view(mac, advanced, compact));
+        }
+        return page.padding(padding).into();
+    }
     // Noise control
     let mut modes = vec![];
     if state.allow_off_mode {
@@ -167,18 +155,67 @@ pub fn airpods_view<'a>(
         AirPodsNoiseControlMode::Transparency,
         AirPodsNoiseControlMode::Adaptive,
     ]);
+    let mut choices = column![].spacing(6);
+    for group in modes.chunks(if compact { 2 } else { 4 }) {
+        let mut line = row![].spacing(6);
+        for &mode in group {
+            let active = mode == state.noise_control_mode;
+            let path = match mode {
+                AirPodsNoiseControlMode::Off => include_bytes!("../../assets/icons/off.svg").as_slice(),
+                AirPodsNoiseControlMode::NoiseCancellation => {
+                    include_bytes!("../../assets/icons/cancel.svg").as_slice()
+                }
+                AirPodsNoiseControlMode::Transparency => {
+                    include_bytes!("../../assets/icons/transparent.svg").as_slice()
+                }
+                AirPodsNoiseControlMode::Adaptive => {
+                    include_bytes!("../../assets/icons/adaptive.svg").as_slice()
+                }
+            };
+            let symbol =
+                components::glyph::icon(path, 26).style(move |theme, _| iced::widget::svg::Style {
+                    color: Some(if active { Color::WHITE } else { theme.palette().primary }),
+                });
+            let label = if mode == AirPodsNoiseControlMode::NoiseCancellation {
+                "Cancellation"
+            } else {
+                mode_label(mode)
+            };
+            let body = column![symbol, text(label).size(if compact { 12 } else { 13 })]
+                .spacing(5)
+                .align_x(Alignment::Center)
+                .width(Length::Fill);
+            line = line.push(
+                button(body)
+                    .width(Length::Fill)
+                    .padding([10, 2])
+                    .style(move |theme: &Theme, status| {
+                        let p = theme.palette();
+                        let bg = if active {
+                            iced::color!(0x0071e3)
+                        } else if status == button::Status::Hovered {
+                            p.primary.scale_alpha(0.14)
+                        } else {
+                            p.text.scale_alpha(0.05)
+                        };
+                        button::Style {
+                            background: Some(bg.into()),
+                            text_color: if active { Color::WHITE } else { p.text },
+                            border: Border::default().rounded(12),
+                            ..Default::default()
+                        }
+                    })
+                    .on_press(change(mac, AirPodsChange::NoiseControlMode(mode))),
+            );
+        }
+        choices = choices.push(line);
+    }
     let noise_control = section(
-        "Noise control",
+        "Noise Control",
         vec![
             column![
-                segmented(
-                    modes.iter().map(|m| (*m, mode_label(*m).to_string())).collect(),
-                    Some(state.noise_control_mode),
-                    move |m| change(mac, AirPodsChange::NoiseControlMode(m)),
-                ),
-                text(mode_description(state.noise_control_mode))
-                    .size(12)
-                    .style(muted_text),
+                choices,
+                text(mode_description(state.noise_control_mode)).size(12).style(muted_text),
             ]
             .spacing(8)
             .padding([12, 16])
@@ -187,6 +224,7 @@ pub fn airpods_view<'a>(
                 "Allow Off mode",
                 Some("Adds an Off option to the listening modes.".to_string()),
                 toggler(state.allow_off_mode)
+                    .style(crate::ui::components::switch)
                     .on_toggle(move |v| change(mac, AirPodsChange::AllowOffMode(v)))
                     .size(22),
             ),
@@ -200,6 +238,7 @@ pub fn airpods_view<'a>(
                 "Conversation awareness",
                 Some("Lowers the volume when you start speaking.".to_string()),
                 toggler(state.conversation_awareness_enabled)
+                    .style(crate::ui::components::switch)
                     .on_toggle(move |v| change(mac, AirPodsChange::ConversationAwareness(v)))
                     .size(22),
             ),
@@ -207,6 +246,7 @@ pub fn airpods_view<'a>(
                 "Personalized volume",
                 Some("Adjusts the volume in response to your environment.".to_string()),
                 toggler(state.personalized_volume_enabled)
+                    .style(crate::ui::components::switch)
                     .on_toggle(move |v| change(mac, AirPodsChange::PersonalizedVolume(v)))
                     .size(22),
             ),
@@ -215,9 +255,9 @@ pub fn airpods_view<'a>(
 
     let about = about_section(mac, devices_list, state, about_expanded);
 
-    column![hero(state, last_case, compact), tiles(state, compact), noise_control, audio, about]
-        .spacing(20)
-        .padding(if compact { [16, 12] } else { [20, 24] })
+    column![hero(state, last_case, compact), noise_control, audio, about, Space::new().height(12)]
+        .spacing(18)
+        .padding(padding)
         .into()
 }
 
@@ -255,9 +295,7 @@ fn about_section<'a>(
             text("About this device").size(15).font(components::bold()),
             Space::new().width(Length::Fill),
             text(if expanded { "Hide" } else { "Show" }).size(13).style(|theme: &Theme| {
-                text::Style {
-                    color: Some(theme.extended_palette().primary.base.color),
-                }
+                text::Style { color: Some(theme.extended_palette().primary.base.color) }
             }),
         ]
         .align_y(Alignment::Center),
@@ -306,7 +344,10 @@ fn about_section<'a>(
             }
             rows.push(value_row("Build", text(info.version3.clone()).size(14).into()));
             if !info.hardware_revision.is_empty() {
-                rows.push(value_row("Hardware revision", text(info.hardware_revision.clone()).size(14).into()));
+                rows.push(value_row(
+                    "Hardware revision",
+                    text(info.hardware_revision.clone()).size(14).into(),
+                ));
             }
             if !info.updater_identifier.is_empty() {
                 rows.push(value_row("Updater identifier", copyable(info.updater_identifier.clone())));
@@ -322,13 +363,12 @@ fn about_section<'a>(
     for (i, r) in rows.into_iter().enumerate() {
         body = body.push(r);
         if i + 1 < count {
-            body = body.push(
-                container(Space::new().height(1)).width(Length::Fill).style(|theme: &Theme| {
-                    iced::widget::container::Style::default().background(
-                        theme.extended_palette().background.base.text.scale_alpha(0.08),
-                    )
-                }),
-            );
+            body = body.push(container(Space::new().height(1)).width(Length::Fill).style(
+                |theme: &Theme| {
+                    iced::widget::container::Style::default()
+                        .background(theme.extended_palette().background.base.text.scale_alpha(0.08))
+                },
+            ));
         }
     }
     column![
@@ -352,7 +392,9 @@ pub fn send_change(aacp_manager: Arc<AACPManager>, change: &AirPodsChange) {
             });
             return;
         }
-        AirPodsChange::NoiseControlMode(mode) => (ControlCommandIdentifiers::ListeningMode, mode.to_byte()),
+        AirPodsChange::NoiseControlMode(mode) => {
+            (ControlCommandIdentifiers::ListeningMode, mode.to_byte())
+        }
         AirPodsChange::ConversationAwareness(v) => {
             (ControlCommandIdentifiers::ConversationDetectConfig, if *v { 0x01 } else { 0x02 })
         }
@@ -370,7 +412,6 @@ pub fn send_change(aacp_manager: Arc<AACPManager>, change: &AirPodsChange) {
     });
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -386,10 +427,15 @@ mod tests {
             allow_off_mode: true,
             battery,
             ear_status: ear,
+            control_values: HashMap::new(),
         }
     }
 
-    fn bat(c: BatteryComponent, level: u8, status: crate::bluetooth::aacp::BatteryStatus) -> BatteryInfo {
+    fn bat(
+        c: BatteryComponent,
+        level: u8,
+        status: crate::bluetooth::aacp::BatteryStatus,
+    ) -> BatteryInfo {
         BatteryInfo { component: c, level, status }
     }
 
@@ -414,8 +460,32 @@ mod tests {
         for st in &states {
             for about in [false, true] {
                 for compact in [false, true] {
-                    let _ = airpods_view("AA:BB:CC:DD:EE:FF", &devices, st, about, Some((last_case.clone(), "2 h ago".into())), compact);
-                    let _ = airpods_view("AA:BB:CC:DD:EE:FF", &devices, st, about, None, compact);
+                    let _ = airpods_view(
+                        "AA:BB:CC:DD:EE:FF",
+                        &devices,
+                        st,
+                        Pane::Audio,
+                        about,
+                        Some((last_case.clone(), "2 h ago".into())),
+                        compact,
+                        None,
+                        None,
+                        false,
+                    );
+                    for pane in [Pane::Audio, Pane::Controls, Pane::Hearing] {
+                        let _ = airpods_view(
+                            "AA:BB:CC:DD:EE:FF",
+                            &devices,
+                            st,
+                            pane,
+                            about,
+                            None,
+                            compact,
+                            None,
+                            None,
+                            false,
+                        );
+                    }
                 }
             }
         }
@@ -432,8 +502,6 @@ mod tests {
             assert!(!mode_label(m).is_empty());
             assert!(mode_description(m).ends_with('.'));
         }
-        assert_eq!(capitalize("both in ear"), "Both in ear");
-        assert_eq!(capitalize(""), "");
     }
 
     #[test]

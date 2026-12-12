@@ -1,5 +1,5 @@
 //! Reusable UI building blocks: cards, setting rows, segmented buttons, chips,
-//! summary tiles, battery rings, page headers and sidebar items.
+//! battery rings, page headers and sidebar items.
 //!
 //! The layout (sidebar with app header and status footer, overview "hero" card
 //! with battery rings, grouped settings cards, segmented controls) is inspired by
@@ -10,26 +10,80 @@ use crate::bluetooth::aacp::{BatteryInfo, BatteryStatus};
 use iced::font::Weight;
 use iced::widget::{Space, button, canvas, column, container, row, rule, stack, text};
 use iced::{
-    Alignment, Background, Border, Color, Element, Font, Length, Point, Radians, Rectangle,
-    Renderer, Theme, mouse,
+    Alignment, Background, Border, Color, Element, Font, Length, Point, Radians, Rectangle, Renderer,
+    Theme, mouse,
 };
 
-pub const RADIUS: f32 = 14.0;
+pub const RADIUS: f32 = 16.0;
 
-/// Glyphs from the bundled SF Pro font (SF Symbols private-use code points).
+pub fn appearance(dark: bool) -> Theme {
+    let mut palette = if dark { Theme::Dark } else { Theme::Light }.palette();
+    palette.background = if dark { iced::color!(0x141416) } else { iced::color!(0xf3f4f8) };
+    palette.text = if dark { iced::color!(0xf5f5f7) } else { iced::color!(0x1d1d1f) };
+    palette.primary = if dark { iced::color!(0x399aff) } else { iced::color!(0x006de3) };
+    palette.success = iced::color!(0x30c65e);
+    Theme::custom(if dark { "Graphite" } else { "Cloud" }, palette)
+}
+
+pub fn switch(theme: &Theme, status: iced::widget::toggler::Status) -> iced::widget::toggler::Style {
+    use iced::widget::toggler::{self, Status};
+    let mut style = toggler::default(theme, status);
+    let (on, alpha) = match status {
+        Status::Disabled { is_toggled } => (is_toggled, 0.48),
+        Status::Active { is_toggled } | Status::Hovered { is_toggled } => (is_toggled, 1.0),
+    };
+    let track = if on {
+        iced::color!(0x30c65e)
+    } else if theme.extended_palette().is_dark {
+        iced::color!(0x55555a)
+    } else {
+        iced::color!(0xcccdd3)
+    };
+    style.background = track.scale_alpha(alpha).into();
+    style.foreground = Color::WHITE.scale_alpha(alpha).into();
+    style.padding_ratio = 0.09;
+    style
+}
+
+fn surface(theme: &Theme) -> Color {
+    match theme.to_string().as_str() {
+        "Cloud" => Color::WHITE,
+        "Graphite" => iced::color!(0x242426),
+        _ => theme.extended_palette().background.weak.color,
+    }
+}
+
+/// Monochrome SVGs use the current theme and need no symbol font.
 pub mod glyph {
-    // Picked by rendering the font's glyphs; see the battery-ring and sidebar uses.
-    pub const AIRPODS: &str = "\u{100E38}";
-    pub const HEADPHONES: &str = "\u{100EB9}";
-    pub const GEAR: &str = "\u{100EBC}";
-    pub const BOLT: &str = "\u{1002E6}";
+    use iced::{
+        Theme,
+        widget::{Svg, svg},
+    };
+
+    pub type Symbol = &'static [u8];
+    pub const AIRPODS: Symbol = include_bytes!("../../assets/icons/earbuds.svg");
+    pub const HEADPHONES: Symbol = include_bytes!("../../assets/icons/headphones.svg");
+    pub const GEAR: Symbol = include_bytes!("../../assets/icons/settings.svg");
+    pub const BOLT: Symbol = include_bytes!("../../assets/icons/charge.svg");
+    pub const PAIR: Symbol = include_bytes!("../../assets/icons/pair.svg");
+    pub const WARNING: Symbol = include_bytes!("../../assets/icons/warning.svg");
+
+    pub fn icon<'a>(source: Symbol, size: u32) -> Svg<'a> {
+        svg(svg::Handle::from_memory(source)).width(size).height(size).style(move |theme: &Theme, _| {
+            let palette = theme.extended_palette();
+            let color = match source {
+                WARNING => palette.warning.strong.color,
+                BOLT => palette.success.strong.color,
+                AIRPODS if size > 24 => palette.primary.base.color,
+                _ => palette.background.base.text,
+            };
+            svg::Style { color: Some(color) }
+        })
+    }
 }
 
 pub fn font(weight: Weight) -> Font {
-    Font {
-        weight,
-        ..Font::with_name("SF Pro Text")
-    }
+    Font { weight, ..Font::with_name("SF Pro Text") }
 }
 
 /// Emphasis font. The bundled SF Pro is a single static Regular (400) face, so
@@ -46,16 +100,16 @@ pub fn muted(theme: &Theme) -> Color {
 }
 
 pub fn muted_text(theme: &Theme) -> text::Style {
-    text::Style {
-        color: Some(muted(theme)),
-    }
+    text::Style { color: Some(muted(theme)) }
 }
 
 pub fn card_style(theme: &Theme) -> container::Style {
     let p = theme.extended_palette();
     container::Style::default()
-        .background(p.background.weak.color)
-        .border(Border::default().rounded(RADIUS))
+        .background(surface(theme))
+        .border(
+            Border::default().rounded(RADIUS).width(1).color(p.background.base.text.scale_alpha(0.055)),
+        )
         .color(p.background.weak.text)
 }
 
@@ -84,7 +138,7 @@ pub fn section<'a, M: 'a>(title: &'a str, rows: Vec<Element<'a, M>>) -> Element<
             body = body.push(divider());
         }
     }
-    column![text(title).size(15).font(bold()), card(body)]
+    column![container(text(title).size(14).style(muted_text)).padding([0, 10]), card(body)]
         .spacing(8)
         .into()
 }
@@ -99,11 +153,7 @@ pub fn setting_row<'a, M: 'a>(
     if let Some(sub) = subtitle {
         labels = labels.push(text(sub).size(12).style(muted_text));
     }
-    row![labels, control.into()]
-        .spacing(16)
-        .align_y(Alignment::Center)
-        .padding([12, 16])
-        .into()
+    row![labels, control.into()].spacing(16).align_y(Alignment::Center).padding([12, 16]).into()
 }
 
 /// Like [`setting_row`], but with the control under the labels; used for wide
@@ -134,11 +184,14 @@ where
         let is_selected = selected == Some(value);
         button(text(label).size(13).align_x(Alignment::Center).width(Length::Fill))
             .width(Length::Fill)
-            .padding([6, 10])
+            .padding([7, 3])
             .style(move |theme: &Theme, status| {
                 let p = theme.extended_palette();
                 let (bg, fg) = if is_selected {
-                    (Some(p.primary.base.color), p.primary.base.text)
+                    (
+                        Some(if p.is_dark { iced::color!(0x56565b) } else { surface(theme) }),
+                        p.background.base.text,
+                    )
                 } else if matches!(status, button::Status::Hovered) {
                     (Some(p.background.strong.color), p.background.base.text)
                 } else {
@@ -158,8 +211,8 @@ where
         .padding(3)
         .style(|theme: &Theme| {
             container::Style::default()
-                .background(theme.extended_palette().background.base.color)
-                .border(Border::default().rounded(RADIUS - 2.0))
+                .background(theme.palette().text.scale_alpha(0.085))
+                .border(Border::default().rounded(12))
         })
         .into()
 }
@@ -168,36 +221,19 @@ where
 pub fn chip<'a, M: 'a>(label: String, dot: Option<Color>) -> Element<'a, M> {
     let mut content = row![].spacing(6).align_y(Alignment::Center);
     if let Some(color) = dot {
-        content = content.push(
-            container(Space::new().width(8).height(8)).style(move |_: &Theme| {
-                container::Style::default()
-                    .background(color)
-                    .border(Border::default().rounded(4))
-            }),
-        );
+        content = content.push(container(Space::new().width(8).height(8)).style(move |_: &Theme| {
+            container::Style::default().background(color).border(Border::default().rounded(4))
+        }));
     }
     content = content.push(text(label).size(12));
     container(content)
         .padding([4, 10])
         .style(|theme: &Theme| {
             container::Style::default()
-                .background(theme.extended_palette().background.strong.color)
+                .background(theme.palette().text.scale_alpha(0.075))
                 .border(Border::default().rounded(999))
         })
         .into()
-}
-
-/// A summary tile: small label over a value.
-pub fn tile<'a, M: 'a>(label: &'a str, value: String) -> Element<'a, M> {
-    card(
-        column![
-            text(label).size(12).style(muted_text),
-            text(value).size(15).font(bold()),
-        ]
-        .spacing(2),
-    )
-    .padding([12, 16])
-    .into()
 }
 
 /// Ring gauge for one battery component.
@@ -228,7 +264,7 @@ impl<M> canvas::Program<M> for Ring {
     ) -> Vec<canvas::Geometry> {
         let p = theme.extended_palette();
         let mut frame = canvas::Frame::new(renderer, bounds.size());
-        let stroke_width = 6.0;
+        let stroke_width = 4.5;
         let center = Point::new(bounds.width / 2.0, bounds.height / 2.0);
         let radius = bounds.width.min(bounds.height) / 2.0 - stroke_width / 2.0;
 
@@ -237,7 +273,7 @@ impl<M> canvas::Program<M> for Ring {
             &track,
             canvas::Stroke::default()
                 .with_width(stroke_width)
-                .with_color(p.background.strong.color),
+                .with_color(theme.palette().text.scale_alpha(0.12)),
         );
 
         if self.fraction > 0.0 {
@@ -287,20 +323,19 @@ pub fn battery_ring<'a, M: 'a>(
                 11..=20 => RingColor::Low,
                 _ => RingColor::Good,
             };
-            let charging = if b.status == BatteryStatus::Charging && !last_known {
-                glyph::BOLT
-            } else {
-                ""
-            };
             (
                 b.level as f32 / 100.0,
                 kind,
                 last_known || (b.status == BatteryStatus::Disconnected && label != "Case"),
-                format!("{}%{}", b.level, charging),
+                format!("{}%", b.level),
             )
         }
         None => (0.0, RingColor::Unknown, false, "–".to_string()),
     };
+    let mut center = row![text(center_label).size(13).font(bold())].align_y(Alignment::Center);
+    if !last_known && battery.is_some_and(|b| b.status == BatteryStatus::Charging) {
+        center = center.push(glyph::icon(glyph::BOLT, 13));
+    }
     let caption = match battery {
         Some(_) if last_known => format!("{label} · {}", last_seen.unwrap_or_default()),
         Some(b) if b.status == BatteryStatus::Disconnected && label != "Case" => {
@@ -310,18 +345,10 @@ pub fn battery_ring<'a, M: 'a>(
     };
     column![
         stack![
-            canvas(Ring {
-                fraction,
-                color_kind,
-                dimmed,
-            })
-            .width(SIZE)
-            .height(SIZE),
-            container(text(center_label).size(13).font(bold()))
-                .center_x(SIZE)
-                .center_y(SIZE),
+            canvas(Ring { fraction, color_kind, dimmed }).width(SIZE).height(SIZE),
+            container(center).center_x(SIZE).center_y(SIZE),
         ],
-        text(caption).size(12).style(muted_text),
+        text(caption).size(12).width(72).align_x(Alignment::Center).style(muted_text),
     ]
     .spacing(6)
     .align_x(Alignment::Center)
@@ -329,10 +356,7 @@ pub fn battery_ring<'a, M: 'a>(
 }
 
 /// Page title bar with an optional element on the right.
-pub fn page_header<'a, M: 'a>(
-    title: String,
-    right: Option<Element<'a, M>>,
-) -> Element<'a, M> {
+pub fn page_header<'a, M: 'a>(title: String, right: Option<Element<'a, M>>) -> Element<'a, M> {
     let mut bar = row![text(title).size(20).font(bold()), Space::new().width(Length::Fill)]
         .align_y(Alignment::Center)
         .padding([14, 24]);
@@ -344,46 +368,51 @@ pub fn page_header<'a, M: 'a>(
 
 /// Sidebar navigation item. `compact` shows only the icon (narrow windows).
 pub fn nav_item<'a, M: Clone + 'a>(
-    icon: &'a str,
+    icon: glyph::Symbol,
     label: String,
     sublabel: Option<String>,
     selected: bool,
     on_press: M,
     compact: bool,
 ) -> Element<'a, M> {
+    let hint = label.clone();
     let content: Element<'a, M> = if compact {
-        container(text(icon).size(18)).center_x(Length::Fill).into()
+        container(glyph::icon(icon, 22)).center_x(Length::Fill).into()
     } else {
         let mut labels = column![text(label).size(14)].spacing(1);
         if let Some(sub) = sublabel {
             labels = labels.push(text(sub).size(11).style(muted_text));
         }
-        row![text(icon).size(16).width(22), labels]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .into()
+        row![glyph::icon(icon, 20), labels].spacing(8).align_y(Alignment::Center).into()
     };
-    button(content)
-    .width(Length::Fill)
-    .padding([8, 10])
-    .style(move |theme: &Theme, status| {
-        let p = theme.extended_palette();
-        let bg = if selected {
-            Some(p.background.strong.color)
-        } else if matches!(status, button::Status::Hovered) {
-            Some(p.background.weak.color)
-        } else {
-            None
-        };
-        button::Style {
-            background: bg.map(Background::Color),
-            text_color: p.background.base.text,
-            border: Border::default().rounded(10),
-            ..Default::default()
-        }
-    })
-    .on_press(on_press)
-    .into()
+    let item = button(content)
+        .width(Length::Fill)
+        .padding([8, 10])
+        .style(move |theme: &Theme, status| {
+            let p = theme.extended_palette();
+            let bg = if selected {
+                Some(p.primary.base.color.scale_alpha(0.18))
+            } else if matches!(status, button::Status::Hovered) {
+                Some(p.background.weak.color)
+            } else {
+                None
+            };
+            button::Style {
+                background: bg.map(Background::Color),
+                text_color: p.background.base.text,
+                border: Border::default().rounded(10),
+                ..Default::default()
+            }
+        })
+        .on_press(on_press);
+    if compact {
+        iced::widget::tooltip(item, text(hint).size(13), iced::widget::tooltip::Position::Right)
+            .padding(8)
+            .style(container::rounded_box)
+            .into()
+    } else {
+        item.into()
+    }
 }
 
 #[cfg(test)]
@@ -416,11 +445,14 @@ mod tests {
             segmented(vec![(Choice::A, "A".into()), (Choice::B, "B".into())], Some(Choice::B), |c| c);
         let _: Element<'_, Choice> = segmented(vec![], None, |c| c);
         let _: Element<'_, ()> = section("Empty", vec![]);
-        let _: Element<'_, ()> = section("Rows", vec![setting_row("t", None, text("x")), setting_row("t", Some("s".into()), text("y"))]);
+        let _: Element<'_, ()> = section(
+            "Rows",
+            vec![setting_row("t", None, text("x")), setting_row("t", Some("s".into()), text("y"))],
+        );
         let _: Element<'_, ()> = chip("Connected".into(), Some(Color::WHITE));
-        let _: Element<'_, ()> = tile("Label", "Value".into());
         let _: Element<'_, ()> = page_header("Title".into(), None);
-        let _: Element<'_, ()> = nav_item("+", "Item".into(), Some("sub".into()), true, (), false);
-        let _: Element<'_, ()> = nav_item("+", "Item".into(), None, false, (), true);
+        let _: Element<'_, ()> =
+            nav_item(glyph::PAIR, "Item".into(), Some("sub".into()), true, (), false);
+        let _: Element<'_, ()> = nav_item(glyph::PAIR, "Item".into(), None, false, (), true);
     }
 }

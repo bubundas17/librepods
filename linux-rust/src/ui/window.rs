@@ -2,11 +2,12 @@ use crate::bluetooth::aacp::{
     AACPEvent, BatteryComponent, BatteryInfo, BatteryStatus, ControlCommandIdentifiers,
 };
 use crate::bluetooth::managers::DeviceManagers;
+use crate::bluetooth::advanced::Profile;
 use crate::devices::enums::{
     AirPodsNoiseControlMode, AirPodsState, DeviceData, DeviceState, DeviceType, NothingAncMode,
     NothingState,
 };
-use crate::ui::airpods::airpods_view;
+use crate::ui::airpods::{airpods_view,Pane};
 use crate::ui::messages::BluetoothUIMessage;
 use crate::ui::nothing::nothing_view;
 use crate::utils::{MyTheme, get_app_settings_path, get_devices_path, is_autostart_enabled, set_autostart};
@@ -16,7 +17,7 @@ use iced::overlay::menu;
 use iced::widget::button::Style;
 use iced::widget::rule::FillMode;
 use iced::widget::{
-    Space, button, column, combo_box, container, image, row, rule, scrollable, text,
+    Space, button, column, combo_box, container, svg, row, rule, scrollable, text,
     text_input, toggler
 };
 use crate::ui::components;
@@ -68,7 +69,7 @@ pub const APP_ID: &str = "me.kavishdevar.librepods";
 
 fn main_window_settings() -> window::Settings {
     let mut settings = window::Settings::default();
-    settings.size = Size::new(DEFAULT_WIDTH, 640.0);
+    settings.size = Size::new(DEFAULT_WIDTH, 740.0);
     settings.min_size = Some(Size::new(360.0, 420.0));
     // Embed the icon: a relative path is resolved against the current working
     // directory at runtime, which is never the source tree for an installed app.
@@ -98,8 +99,13 @@ pub struct App {
     prefer_aac: bool,
     low_battery_notifications: bool,
     call_audio: crate::utils::CallAudio,
+    vendor_id_enabled: bool,
+    vendor_id_available: bool,
+    vendor_id_pending: bool,
+    vendor_id_error: Option<String>,
     start_on_login: bool,
     /// Whether the "About this device" card is expanded.
+    pane: Pane,
     about_expanded: bool,
     /// Last case battery seen per device, shown while the case is out of reach.
     /// Last live case battery per device, saved across restarts.
@@ -118,6 +124,16 @@ pub struct App {
     system_dark: Option<bool>,
     /// Bluetooth adapter state: `Some(false)` = off or no adapter, `None` = not known yet.
     bluetooth_on: Option<bool>,
+    advanced: Option<crate::ui::advanced::AdvancedUi>,
+    general_pending: bool,
+    general_message: Option<String>,
+    hearing_confirm: Option<String>,
+    hires_enabled: bool,
+    hires_agc: bool,
+    hires_reset: bool,
+    hires_pause_convo: bool,
+    hires_pending: bool,
+    hires_error: Option<String>,
 }
 
 pub struct BluetoothState {
@@ -137,6 +153,7 @@ pub enum Message {
     WindowOpened(window::Id),
     WindowClosed(window::Id),
     WindowResized(f32),
+    SelectPane(Pane),
     SelectTab(Tab),
     ThemeSelected(MyTheme),
     CopyToClipboard(String),
@@ -157,6 +174,28 @@ pub enum Message {
     PreferAacChanged(bool),
     LowBatteryNotificationsChanged(bool),
     CallAudioChanged(crate::utils::CallAudio),
+    VendorIdChanged(bool),
+    VendorIdFinished(Result<bool, String>),
+    AdvancedLoad(String),
+    AdvancedReconnect(String),
+    AdvancedLoaded(String, Result<crate::bluetooth::advanced::Snapshot, String>),
+    AdvancedEdit(Profile, crate::ui::advanced::Edit),
+    AdvancedApply(Profile),
+    AdvancedApplied(String, Profile, Result<Vec<u8>, String>),
+    AdvancedLoud(bool),
+    AdvancedLoudApplied(String, Result<bool, String>),
+    GeneralSet(String, ControlCommandIdentifiers, u8),
+    GeneralApplied(String, ControlCommandIdentifiers, u8, Result<(), String>),
+    HearingPrompt(String),
+    HearingCancel,
+    HearingSet(String, bool),
+    HearingApplied(String, bool, Result<(), String>),
+    HiResChanged(bool),
+    HiResFinished(bool, Result<(), String>),
+    HiResAgcChanged(bool),
+    HiResResetChanged(bool),
+    HiResPauseConvoChanged(bool),
+    HiResTick,
     StartOnLoginChanged(bool),
     ToggleAboutDevice,
     /// Connect a paired device, e.g. AirPods that are currently with an iPhone.
@@ -211,10 +250,10 @@ pub enum Tab {
 
 /// Sidebar width, and the icon-only width used in narrow windows.
 const SIDEBAR_WIDTH: f32 = 220.0;
-const DEFAULT_WIDTH: f32 = 920.0;
+const DEFAULT_WIDTH: f32 = 980.0;
 const SIDEBAR_COMPACT: f32 = 64.0;
 /// Below this window width, the sidebar shows icons only and cards stack.
-const COMPACT_BELOW: f32 = 720.0;
+const COMPACT_BELOW: f32 = 810.0;
 
 impl App {
     pub fn new(
@@ -260,6 +299,7 @@ impl App {
             .and_then(|v| v.get("low_battery_notifications").cloned())
             .and_then(|s| serde_json::from_value(s).ok())
             .unwrap_or(true);
+        let vendor_status = crate::vendor_id::status();
 
         let bluetooth_state = BluetoothState::new();
 
@@ -315,7 +355,12 @@ impl App {
                 prefer_aac,
                 low_battery_notifications,
                 call_audio: crate::utils::load_call_audio(),
+                vendor_id_enabled: vendor_status.as_ref().copied().unwrap_or(false),
+                vendor_id_available: vendor_status.is_ok(),
+                vendor_id_pending: false,
+                vendor_id_error: vendor_status.err(),
                 start_on_login: is_autostart_enabled(),
+                pane: Pane::Audio,
                 about_expanded: false,
                 saved_cases: crate::utils::load_last_cases(),
                 connecting: Default::default(),
@@ -325,6 +370,16 @@ impl App {
                 rename_generation: 0,
                 pairing: None,
                 system_dark: crate::ui::system_theme::read(),
+                advanced: None,
+                general_pending: false,
+                general_message: None,
+                hearing_confirm: None,
+                hires_enabled: crate::utils::load_hires_setting("hires_mic_enabled", false),
+                hires_agc: crate::utils::load_hires_setting("hires_mic_agc", true),
+                hires_reset: crate::utils::load_hires_setting("hires_mic_a2dp_reset", true),
+                hires_pause_convo: crate::utils::load_hires_setting("hires_mic_pause_convo", false),
+                hires_pending: false,
+                hires_error: None,
                 bluetooth_on: None,
             },
             Task::batch(vec![open_task, wait_task]),
@@ -353,7 +408,18 @@ impl App {
             }
             Message::SelectTab(tab) => {
                 self.selected_tab = tab;
-                Task::none()
+                self.pane = Pane::Audio;
+                iced::widget::operation::snap_to("page", scrollable::RelativeOffset::START)
+            }
+            Message::SelectPane(pane) => {
+                self.pane = pane;
+                let scroll = iced::widget::operation::snap_to("page", scrollable::RelativeOffset::START);
+                if pane == Pane::Hearing && self.advanced.is_none()
+                    && let Tab::Device(mac) = &self.selected_tab
+                {
+                    return Task::batch([scroll, self.update(Message::AdvancedLoad(mac.clone()))]);
+                }
+                scroll
             }
             Message::ThemeSelected(theme) => {
                 self.selected_theme = theme;
@@ -455,6 +521,14 @@ impl App {
                             .retain(|device| device != &mac);
 
                         self.device_states.remove(&mac);
+                        // A user-requested reconnect owns the old channel and will
+                        // deliver the new settings to this same editor.
+                        if !self.advanced.as_ref().is_some_and(|s| s.mac == mac && s.reconnecting) {
+                            if self.advanced.as_ref().is_some_and(|s| s.mac == mac) {
+                                self.advanced = None;
+                            }
+                            crate::utils::spawn_bg(async move { crate::bluetooth::advanced::forget(&mac).await; });
+                        }
 
 
                         Task::batch(vec![wait_task])
@@ -483,7 +557,11 @@ impl App {
                         }
                         debug!("AACP UI Event for {}: {:?}", mac, event);
                         match event {
-                            AACPEvent::ControlCommand(status) => match status.identifier {
+                            AACPEvent::ControlCommand(status) => {
+                                if let Some(DeviceState::AirPods(state)) = self.device_states.get_mut(&mac) {
+                                    state.control_values.insert(status.identifier, status.value.clone());
+                                }
+                                match status.identifier {
                                 ControlCommandIdentifiers::ListeningMode => {
                                     let mode = status
                                         .value
@@ -563,6 +641,7 @@ impl App {
                                 }
                                 _ => {
                                     debug!("Unhandled Control Command Status: {:?}", status);
+                                }
                                 }
                             },
                             AACPEvent::BatteryInfo(battery_info) => {
@@ -849,8 +928,242 @@ impl App {
             Message::StemControlChanged(is_enabled) => {
                 self.stem_control = is_enabled;
                 self.save_settings();
+                let managers = Arc::clone(&self.device_managers);
+                let airpods: Vec<String> = self.devices.iter()
+                    .filter(|(_, device)| device.type_ == DeviceType::AirPods)
+                    .map(|(mac, _)| mac.clone())
+                    .collect();
+                crate::utils::spawn_bg(async move {
+                    let managers = managers.read().await;
+                    let aacp: Vec<_> = airpods.iter()
+                        .filter_map(|mac| managers.get(mac).and_then(|m| m.get_aacp()))
+                        .collect();
+                    drop(managers);
+                    for manager in aacp {
+                        let mask = if is_enabled { 0x07 } else { 0x00 };
+                        if let Err(e) = manager.send_control_command(ControlCommandIdentifiers::StemConfig, &[mask]).await {
+                            error!("Failed to update stem press controls: {}", e);
+                        }
+                    }
+                });
                 Task::none()
             }
+            Message::VendorIdChanged(enabled) => {
+                if self.vendor_id_pending || !self.vendor_id_available {
+                    return Task::none();
+                }
+                self.vendor_id_pending = true;
+                self.vendor_id_error = None;
+                Task::perform(async move {
+                    tokio::task::spawn_blocking(move || crate::vendor_id::apply(enabled))
+                        .await.unwrap_or_else(|e| Err(format!("Could not update Bluetooth settings: {e}")))
+                }, Message::VendorIdFinished)
+            }
+            Message::VendorIdFinished(result) => {
+                self.vendor_id_pending = false;
+                match result {
+                    Ok(enabled) => self.vendor_id_enabled = enabled,
+                    Err(error) => {
+                        self.vendor_id_error = Some(error);
+                        match crate::vendor_id::status() {
+                            Ok(enabled) => self.vendor_id_enabled = enabled,
+                            Err(_) => self.vendor_id_available = false,
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::AdvancedLoad(mac) => {
+                if self.advanced.as_ref().is_some_and(|ui| ui.pending) { return Task::none(); }
+                if let Some(ui) = self.advanced.as_mut().filter(|ui| ui.mac == mac) {
+                    if ui.has_edits() { return Task::none(); }
+                    ui.pending = true;
+                    ui.error = None;
+                } else {
+                    self.advanced = Some(crate::ui::advanced::AdvancedUi::new(mac.clone()));
+                }
+                let task_mac = mac.clone();
+                Task::perform(async move { crate::bluetooth::advanced::load(&task_mac).await },
+                    move |result| Message::AdvancedLoaded(mac.clone(), result))
+            }
+            Message::AdvancedReconnect(mac) => {
+                let Some(ui) = self.advanced.as_mut().filter(|ui| ui.mac == mac && ui.can_reconnect())
+                    else { return Task::none(); };
+                ui.pending = true;
+                ui.reconnecting = true;
+                ui.error = None;
+                let task_mac = mac.clone();
+                Task::perform(async move { crate::bluetooth::advanced::reconnect_and_load(&task_mac).await },
+                    move |result| Message::AdvancedLoaded(mac.clone(), result))
+            }
+            Message::AdvancedLoaded(mac, result) => {
+                if let Some(ui) = self.advanced.as_mut().filter(|ui| ui.mac == mac) {
+                    ui.pending = false;
+                    ui.reconnecting = false;
+                    match result {
+                        Ok(snapshot) => ui.loaded(snapshot),
+                        Err(error) => ui.error = Some(error),
+                    }
+                }
+                Task::none()
+            }
+            Message::AdvancedEdit(profile, edit) => {
+                if let Some(ui) = self.advanced.as_mut() {
+                    ui.edit(profile, edit);
+                }
+                Task::none()
+            }
+            Message::AdvancedApply(profile) => {
+                let Some(ui) = &mut self.advanced else { return Task::none(); };
+                let Some(changes) = ui.begin_apply(profile) else { return Task::none(); };
+                let mac = ui.mac.clone();
+                let task_mac = mac.clone();
+                Task::perform(async move { crate::bluetooth::advanced::set_fields(&task_mac, profile, changes).await },
+                    move |result| Message::AdvancedApplied(mac.clone(), profile, result))
+            }
+            Message::AdvancedApplied(mac, profile, result) => {
+                if let Some(ui) = self.advanced.as_mut().filter(|ui| ui.mac == mac) {
+                    ui.finish_apply(profile, result);
+                }
+                Task::none()
+            }
+            Message::AdvancedLoud(enabled) => {
+                let Some(ui) = self.advanced.as_mut().filter(|s| !s.pending) else { return Task::none(); };
+                ui.pending = true;
+                ui.error = None;
+                let mac = ui.mac.clone();
+                let task_mac = mac.clone();
+                Task::perform(async move { crate::bluetooth::advanced::set_loud(&task_mac, enabled).await },
+                    move |result| Message::AdvancedLoudApplied(mac.clone(), result))
+            }
+            Message::AdvancedLoudApplied(mac, result) => {
+                if let Some(ui) = self.advanced.as_mut().filter(|ui| ui.mac == mac) {
+                    ui.pending = false;
+                    match result {
+                        Ok(value) => ui.loud = Some(Ok(value)),
+                        Err(error) => ui.error = Some(error),
+                    }
+                }
+                Task::none()
+            }
+            Message::GeneralSet(mac, id, value) => {
+                if self.general_pending { return Task::none(); }
+                let Some(bytes) = crate::ui::general::command_value(id, value) else { return Task::none(); };
+                self.general_pending = true;
+                self.general_message = None;
+                let managers = Arc::clone(&self.device_managers);
+                let task_mac = mac.clone();
+                Task::perform(async move {
+                    let aacp = managers.read().await.get(&task_mac).and_then(|m| m.get_aacp())
+                        .ok_or_else(|| "AirPods are not connected.".to_string())?;
+                    aacp.send_control_command(id, &bytes).await.map_err(|e| format!("Could not send setting: {e}"))
+                }, move |result| Message::GeneralApplied(mac.clone(), id, value, result))
+            }
+            Message::GeneralApplied(mac, id, value, result) => {
+                self.general_pending = false;
+                match result {
+                    Ok(()) => {
+                        if let Some(DeviceState::AirPods(state)) = self.device_states.get_mut(&mac) {
+                            state.control_values.insert(id, vec![value]);
+                        }
+                        self.general_message = Some("Setting sent to AirPods; reconnect to confirm the saved value.".into());
+                    }
+                    Err(error) => self.general_message = Some(error),
+                }
+                Task::none()
+            }
+            Message::HearingPrompt(mac) => {
+                self.hearing_confirm = Some(mac);
+                Task::none()
+            }
+            Message::HearingCancel => {
+                self.hearing_confirm = None;
+                Task::none()
+            }
+            Message::HearingSet(mac, enabled) => {
+                if self.general_pending || (enabled && self.hearing_confirm.as_deref() != Some(mac.as_str())) {
+                    return Task::none();
+                }
+                if let Some(ui) = self.advanced.as_mut().filter(|ui| ui.mac == mac) {
+                    if ui.pending || ui.has_edits() {
+                        self.general_message = Some("Finish applying or revert your equalizer changes before switching hearing aid mode.".into());
+                        return Task::none();
+                    }
+                    ui.pending = true;
+                }
+                self.hearing_confirm = None;
+                self.general_pending = true;
+                self.general_message = None;
+                let managers = Arc::clone(&self.device_managers);
+                let task_mac = mac.clone();
+                Task::perform(async move {
+                    let aacp = managers.read().await.get(&task_mac).and_then(|m| m.get_aacp())
+                        .ok_or_else(|| "AirPods are not connected.".to_string())?;
+                    if enabled {
+                        crate::bluetooth::advanced::set_fields(&task_mac, Profile::Transparency, [(0, 0.0)].into()).await
+                            .map_err(|e| format!("Could not check or disable customized transparency; hearing aid was not enabled: {e}"))?;
+                    }
+                    aacp.send_control_command(ControlCommandIdentifiers::HearingAid, &[1, if enabled { 1 } else { 2 }]).await
+                        .map_err(|e| format!("Could not send hearing aid setting: {e}. Customized transparency may already have changed."))?;
+                    aacp.send_control_command(ControlCommandIdentifiers::HearingAssistConfig, &[if enabled { 1 } else { 2 }]).await
+                        .map_err(|e| format!("Hearing aid setting was only partly sent: {e}. Reconnect to check its state."))?;
+                    Ok(())
+                }, move |result| Message::HearingApplied(mac.clone(), enabled, result))
+            }
+            Message::HearingApplied(mac, enabled, result) => {
+                self.general_pending = false;
+                if let Some(ui) = self.advanced.as_mut().filter(|ui| ui.mac == mac) {
+                    ui.pending = false;
+                }
+                match result {
+                    Ok(()) => {
+                        if let Some(DeviceState::AirPods(state)) = self.device_states.get_mut(&mac) {
+                            state.control_values.insert(ControlCommandIdentifiers::HearingAid, vec![1, if enabled { 1 } else { 2 }]);
+                            state.control_values.insert(ControlCommandIdentifiers::HearingAssistConfig, vec![if enabled { 1 } else { 2 }]);
+                        }
+                        if self.advanced.as_ref().is_some_and(|ui| ui.mac == mac) {
+                            self.advanced = None;
+                        }
+                        self.general_message = Some("Hearing aid request sent. Reconnect to confirm the saved state.".into());
+                    }
+                    Err(error) => self.general_message = Some(error),
+                }
+                Task::none()
+            }
+            Message::HiResChanged(enabled) => {
+                if self.hires_pending { return Task::none(); }
+                self.hires_pending = true;
+                self.hires_error = None;
+                let managers = Arc::clone(&self.device_managers);
+                let connected = self.bluetooth_state.connected_devices.clone();
+                Task::perform(async move {
+                    let devices: Vec<_> = {
+                        let managers = managers.read().await;
+                        connected.iter().filter_map(|mac| managers.get(mac).and_then(|m| m.get_aacp())).collect()
+                    };
+                    for manager in devices {
+                        manager.set_hires_mic_enabled(enabled).await?;
+                        if enabled { break; } // one virtual source per session
+                    }
+                    if !enabled {
+                        tokio::task::spawn_blocking(|| crate::audio::wireplumber::remove()).await
+                            .map_err(|e| e.to_string())??;
+                    }
+                    Ok(())
+                }, move |result| Message::HiResFinished(enabled, result))
+            }
+            Message::HiResFinished(enabled, result) => {
+                self.hires_pending = false;
+                match result {
+                    Ok(()) => { self.hires_enabled = enabled; self.save_settings(); }
+                    Err(error) => self.hires_error = Some(error),
+                }
+                Task::none()
+            }
+            Message::HiResAgcChanged(enabled) => { self.hires_agc = enabled; self.save_settings(); Task::none() }
+            Message::HiResResetChanged(enabled) => { self.hires_reset = enabled; self.save_settings(); Task::none() }
+            Message::HiResPauseConvoChanged(enabled) => { self.hires_pause_convo = enabled; self.save_settings(); Task::none() }
+            Message::HiResTick => Task::none(),
         }
     }
 
@@ -862,7 +1175,7 @@ impl App {
                 "Overview".to_string(),
                 container(
                     column![
-                        text(components::glyph::AIRPODS).size(48).style(components::muted_text),
+                        components::glyph::icon(components::glyph::AIRPODS, 48),
                         text("No device selected").size(16).font(components::bold()),
                         text("Connect your AirPods and they'll appear in the sidebar.")
                             .size(13)
@@ -881,8 +1194,16 @@ impl App {
             Tab::Pair => ("Pair new AirPods".to_string(), self.pair_page()),
             Tab::AddDevice => ("Add device".to_string(), self.add_device_view(devices_list)),
         };
+        let header = if matches!(&self.selected_tab, Tab::Device(id) if matches!(self.device_states.get(id), Some(DeviceState::AirPods(_)))) {
+            let panes = components::segmented(vec![
+                (Pane::Audio, "Audio".into()), (Pane::Controls, "Controls".into()),
+                (Pane::Hearing, "Hearing".into()),
+            ], Some(self.pane), Message::SelectPane);
+            container(container(panes).max_width(400)).padding([12, 12]).center_x(Length::Fill).into()
+        } else { components::page_header(title, None) };
         row![
             container(self.sidebar(devices_list))
+                .style(|theme: &Theme| container::Style::default().background(theme.palette().text.scale_alpha(0.035)))
                 .width(if compact { SIDEBAR_COMPACT } else { SIDEBAR_WIDTH })
                 .height(Length::Fill),
             rule::vertical(1).style(|theme: &Theme| rule::Style {
@@ -892,8 +1213,8 @@ impl App {
                 snap: true,
             }),
             column![
-                components::page_header(title, None),
-                scrollable(body).height(Length::Fill),
+                header,
+                scrollable(container(container(body).max_width(800)).center_x(Length::Fill)).id("page").height(Length::Fill),
             ]
             .width(Length::Fill),
         ]
@@ -903,8 +1224,8 @@ impl App {
     fn theme(&self, _id: window::Id) -> Option<Theme> {
         match (self.selected_theme, self.system_dark) {
             // Choose explicitly; see ui::system_theme for why not to leave it to iced.
-            (MyTheme::System, Some(true)) => Some(Theme::Dark),
-            (MyTheme::System, Some(false)) => Some(Theme::Light),
+            (MyTheme::System, Some(true)) | (MyTheme::Dark, _) => Some(components::appearance(true)),
+            (MyTheme::System, _) | (MyTheme::Light, _) => Some(components::appearance(false)),
             _ => self.selected_theme.to_theme(),
         }
     }
@@ -916,6 +1237,9 @@ impl App {
             window::resize_events().map(|(_, size)| Message::WindowResized(size.width)),
             Subscription::run(crate::ui::system_theme::changes).map(Message::SystemDarkChanged),
             Subscription::run(bluetooth_power_stream).map(Message::BluetoothPowered),
+            if self.hires_enabled && self.window.is_some() {
+                iced::time::every(std::time::Duration::from_millis(500)).map(|_| Message::HiResTick)
+            } else { Subscription::none() },
         ])
     }
 }
@@ -960,6 +1284,10 @@ impl App {
             "prefer_aac": self.prefer_aac,
             "low_battery_notifications": self.low_battery_notifications,
             "call_audio": self.call_audio,
+            "hires_mic_enabled": self.hires_enabled,
+            "hires_mic_agc": self.hires_agc,
+            "hires_mic_a2dp_reset": self.hires_reset,
+            "hires_mic_pause_convo": self.hires_pause_convo,
         }));
         debug!("Writing settings to {}: {}", path.display(), settings);
         if let Err(e) = std::fs::write(&path, settings.to_string()) {
@@ -1009,7 +1337,7 @@ impl App {
     fn sidebar(&self, devices_list: &HashMap<String, DeviceData>) -> Element<'_, Message> {
         let compact = self.is_compact();
         let connected_name = self.connected_device_name(devices_list);
-        let icon = image(image::Handle::from_bytes(include_bytes!("../../assets/icon.png").as_slice()))
+        let icon = svg(svg::Handle::from_memory(include_bytes!("../../assets/icon.svg").as_slice()))
             .width(32)
             .height(32);
         let header: Element<'_, Message> = if compact {
@@ -1019,7 +1347,7 @@ impl App {
                 icon,
                 column![
                     text("LibrePods").size(16).font(components::bold()),
-                    text(connected_name.clone().unwrap_or_else(|| "No device connected".to_string()))
+                    text(if connected_name.is_some() { "Connected" } else { "No device connected" })
                         .size(12)
                         .style(components::muted_text),
                 ]
@@ -1034,7 +1362,7 @@ impl App {
         let mut devices = column![].spacing(4);
         if !compact {
             devices = devices.push(
-                text("DEVICES").size(11).font(components::bold()).style(components::muted_text),
+                text("My Devices").size(13).font(components::bold()).style(components::muted_text),
             );
         }
         let mut devices_vec: Vec<(&String, &DeviceData)> = devices_list.iter().collect();
@@ -1069,9 +1397,11 @@ impl App {
         let mut footer = column![].spacing(4).padding(if compact { [4, 0] } else { [4, 6] });
         if bluetooth_off {
             footer = footer.push(if compact {
-                Element::from(container(text("\u{26A0}").size(16).style(warning_style)).center_x(Length::Fill))
+                Element::from(container(components::glyph::icon(components::glyph::WARNING, 18)).center_x(Length::Fill))
             } else {
-                text("\u{26A0} Bluetooth is off").size(12).style(warning_style).into()
+                row![components::glyph::icon(components::glyph::WARNING, 16),
+                    text("Bluetooth is off").size(12).style(warning_style)]
+                    .align_y(Center).spacing(6).into()
             });
         }
         if !compact {
@@ -1086,7 +1416,7 @@ impl App {
             devices,
             Space::new().height(8),
             components::nav_item(
-                "+",
+                components::glyph::PAIR,
                 "Pair new AirPods".to_string(),
                 None,
                 self.selected_tab == Tab::Pair,
@@ -1125,7 +1455,10 @@ impl App {
                             crate::utils::format_age(crate::utils::now_unix().saturating_sub(c.at)),
                         )
                     });
-                    airpods_view(id, devices_list, state, self.about_expanded, last_case, self.is_compact())
+                    airpods_view(id, devices_list, state, self.pane, self.about_expanded, last_case, self.is_compact(), self.advanced.as_ref(), self.general_message.as_deref(), self.hearing_confirm.as_deref() == Some(id))
+                }
+                _ if self.advanced.as_ref().is_some_and(|ui| ui.mac == id && ui.reconnecting) => {
+                    centered("Reconnecting to load hearing and transparency controls…")
                 }
                 _ if self.bluetooth_state.connected_devices.iter().any(|m| m == id) => {
                     centered("Connecting to your AirPods…")
@@ -1187,7 +1520,7 @@ impl App {
             }
         })
         .on_press_maybe((!connecting).then(|| Message::ConnectDevice(mac.to_string())));
-        let icon = container(text(components::glyph::AIRPODS).size(44).style(components::muted_text))
+        let icon = container(crate::ui::airpods::product(84))
             .center_x(84)
             .center_y(84);
         // Narrow windows: stack, so the name and hint keep their width.
@@ -1275,13 +1608,24 @@ impl App {
             t @ (MyTheme::System | MyTheme::Light | MyTheme::Dark) => Some(t),
             _ => None,
         };
+        let mic_status = if !self.hires_enabled {
+            "Off".to_string()
+        } else if let Ok(managers) = self.device_managers.try_read() {
+            match self.bluetooth_state.connected_devices.iter().find_map(|mac| managers.get(mac).and_then(|m| m.get_aacp())) {
+                Some(aacp) if aacp.mic_active() && aacp.mic_has_audio() => format!("In use by {} · level {:.0}%", aacp.mic_app().unwrap_or_else(|| "an application".into()), (aacp.mic_level().clamp(0.0, 1.0)) * 100.0),
+                Some(aacp) if aacp.mic_active() => "Waiting for microphone audio from AirPods".to_string(),
+                Some(aacp) if aacp.hires_mic_armed() => "Ready · select your AirPods in your recording app".to_string(),
+                Some(_) => "Unavailable · reconnect AirPods or toggle this setting".to_string(),
+                None => "Waiting for AirPods to connect".to_string(),
+            }
+        } else { "Checking microphone…".to_string() };
         column![
-            text("Everything applies instantly.").size(13).style(components::muted_text),
+
             components::section("General", vec![
                 components::setting_row(
                     "Start on login",
                     Some("Launch LibrePods minimized to the tray when you log in.".to_string()),
-                    toggler(self.start_on_login).on_toggle(Message::StartOnLoginChanged).size(22),
+                    toggler(self.start_on_login).style(crate::ui::components::switch).on_toggle(Message::StartOnLoginChanged).size(22),
                 ),
             ]),
             components::section("Appearance", vec![
@@ -1328,18 +1672,19 @@ impl App {
                         }
                         .to_string(),
                     ),
-                    container(components::segmented(
-                        vec![
-                            (crate::utils::CallAudio::Auto, "Automatic".to_string()),
-                            (crate::utils::CallAudio::Reliable, "Reliable".to_string()),
-                            (crate::utils::CallAudio::Quality, "Quality".to_string()),
-                            (crate::utils::CallAudio::Compatible, "Compatible".to_string()),
-                        ],
-                        Some(self.call_audio),
-                        Message::CallAudioChanged,
-                    ))
-                    .width(if compact { Length::Fill } else { Length::Fixed(380.0) })
-                    .into(),
+                    {
+                        use crate::utils::CallAudio::*;
+                        let choices = vec![
+                            (Auto, "Automatic".to_string()), (Reliable, "Reliable".to_string()),
+                            (Quality, "Quality".to_string()), (Compatible, "Compatible".to_string()),
+                        ];
+                        let picker = |items| components::segmented(items, Some(self.call_audio), Message::CallAudioChanged);
+                        if compact {
+                            column![picker(choices[..2].to_vec()), picker(choices[2..].to_vec())].spacing(4).into()
+                        } else {
+                            container(picker(choices)).width(380).into()
+                        }
+                    },
                 )];
                 // Tell the user when their choice was found not to work.
                 if let Some(target) = self.call_audio.profile()
@@ -1359,7 +1704,7 @@ impl App {
                 }
                 rows.push(
                     container(
-                        text("Changes apply from the next call; a call in progress isn't switched.")
+                        text("Changes take effect on your next call.")
                             .size(12)
                             .style(components::muted_text),
                     )
@@ -1368,11 +1713,34 @@ impl App {
                 );
                 rows
             }),
+            components::section("High-resolution microphone", {
+                let control = toggler(self.hires_enabled).style(crate::ui::components::switch).size(22);
+                let control = if self.hires_pending { control } else { control.on_toggle(Message::HiResChanged) };
+                let mut rows = vec![
+                    components::setting_row("AirPods high-resolution microphone",
+                        Some(format!("{mic_status}. Audio is captured only while an app uses this input.")), control),
+                    components::setting_row("Automatic microphone gain",
+                        Some("Adjust microphone level automatically; changes apply to the next recording.".into()),
+                        toggler(self.hires_agc).style(crate::ui::components::switch).on_toggle(Message::HiResAgcChanged).size(22)),
+                    components::setting_row("Restore both earbuds after recording",
+                        Some("Reconnects audio after microphone use; briefly interrupts playback.".into()),
+                        toggler(self.hires_reset).style(crate::ui::components::switch).on_toggle(Message::HiResResetChanged).size(22)),
+                    components::setting_row("Pause Conversation Awareness during recording",
+                        Some("Restore its previous setting after recording stops.".into()),
+                        toggler(self.hires_pause_convo).style(crate::ui::components::switch).on_toggle(Message::HiResPauseConvoChanged).size(22)),
+                ];
+                if let Some(error) = &self.hires_error {
+                    rows.push(container(text(error.clone()).size(12).style(|theme: &Theme| text::Style {
+                        color: Some(theme.extended_palette().danger.base.color),
+                    })).padding([0, 16]).into());
+                }
+                rows
+            }),
             components::section("Notifications", vec![
                 components::setting_row(
                     "Low battery",
                     Some("Notify when an AirPod or the case drops to 20% and 10%.".to_string()),
-                    toggler(self.low_battery_notifications)
+                    toggler(self.low_battery_notifications).style(crate::ui::components::switch)
                         .on_toggle(Message::LowBatteryNotificationsChanged)
                         .size(22),
                 ),
@@ -1381,21 +1749,43 @@ impl App {
                 components::setting_row(
                     "Show battery as text",
                     Some("Use a number instead of a ring for the tray icon.".to_string()),
-                    toggler(self.tray_text_mode).on_toggle(Message::TrayTextModeChanged).size(22),
+                    toggler(self.tray_text_mode).style(crate::ui::components::switch).on_toggle(Message::TrayTextModeChanged).size(22),
                 ),
             ]),
             components::section("Controls", vec![
                 components::setting_row(
                     "Prefer AAC codec",
                     Some("Prefer AAC for Bluetooth audio when available.".to_string()),
-                    toggler(self.prefer_aac).on_toggle(Message::PreferAacChanged).size(22),
+                    toggler(self.prefer_aac).style(crate::ui::components::switch).on_toggle(Message::PreferAacChanged).size(22),
                 ),
                 components::setting_row(
-                    "Stem press track control",
-                    Some("Double press for next track, triple press for previous. Turn off if your desktop already handles AirPods media buttons.".to_string()),
-                    toggler(self.stem_control).on_toggle(Message::StemControlChanged).size(22),
+                    "AirPods press controls",
+                    Some("Single press: play or pause. Double press: next track. Triple press: previous track. Press and hold: change noise control. Turn off to use desktop media controls instead.".to_string()),
+                    toggler(self.stem_control).style(crate::ui::components::switch).on_toggle(Message::StemControlChanged).size(22),
                 ),
             ]),
+            components::section("Bluetooth (advanced)", {
+                let control = toggler(self.vendor_id_enabled).style(crate::ui::components::switch).size(22);
+                let control = if self.vendor_id_pending || !self.vendor_id_available {
+                    control
+                } else {
+                    control.on_toggle(Message::VendorIdChanged)
+                };
+                let mut rows = vec![components::setting_row(
+                    "Apple Vendor ID spoofing",
+                    Some("Identifies this computer as an Apple device to all Bluetooth devices. Requires administrator authorization and restarts Bluetooth. Some devices may disconnect or need re-pairing.".to_string()),
+                    control,
+                )];
+                if self.vendor_id_pending {
+                    rows.push(container(text("Waiting for authorization and Bluetooth restart…").size(12).style(components::muted_text)).padding([0, 16]).into());
+                }
+                if let Some(error) = &self.vendor_id_error {
+                    rows.push(container(text(error.clone()).size(12).style(|theme: &Theme| text::Style {
+                        color: Some(theme.extended_palette().danger.base.color),
+                    })).padding([0, 16]).into());
+                }
+                rows
+            }),
         ]
         .spacing(20)
         .padding(if compact { [16, 12] } else { [20, 24] })
@@ -1642,6 +2032,7 @@ async fn airpods_snapshot(
         personalized_volume_enabled: flag(ControlCommandIdentifiers::AdaptiveVolumeConfig),
         allow_off_mode: allow_off,
         ear_status: state.ear_detection_status.clone(),
+        control_values: state.control_command_status_list.iter().map(|s| (s.identifier, s.value.clone())).collect(),
     })
 }
 

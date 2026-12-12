@@ -1,62 +1,33 @@
-![LibrePods Banner](/imgs/banner.png)
+# LibrePods for Linux · Personal fork
 
-[![XDA Thread](https://img.shields.io/badge/XDA_Forums-Thread-orange)](https://xdaforums.com/t/app-root-for-now-airpodslikenormal-unlock-apple-exclusive-airpods-features-on-android.4707585/)
-[![GitHub release (latest by date)](https://img.shields.io/github/v/release/kavishdevar/librepods)](https://github.com/kavishdevar/librepods/releases/latest)
-[![GitHub all releases](https://img.shields.io/github/downloads/kavishdevar/librepods/total)](https://github.com/kavishdevar/librepods/releases)
-[![GitHub stars](https://img.shields.io/github/stars/kavishdevar/librepods)](https://github.com/kavishdevar/librepods/stargazers)
-[![GitHub issues](https://img.shields.io/github/issues/kavishdevar/librepods)](https://github.com/kavishdevar/librepods/issues)
-[![GitHub license](https://img.shields.io/github/license/kavishdevar/librepods)](https://github.com/kavishdevar/librepods/blob/main/LICENSE)
-[![GitHub contributors](https://img.shields.io/github/contributors/kavishdevar/librepods)](https://github.com/kavishdevar/librepods/graphs/contributors)
+This is my personal fork of [LibrePods](https://github.com/librepods-org/librepods). I use it with my AirPods Pro 3 on Linux. **Feel free to use it, fork it, and adapt it to your setup** under the [AGPL-3.0 license](LICENSE).
 
+My changes focus on the [Rust desktop app](linux-rust/README.md). Thanks to the original LibrePods team and contributors for making this possible.
 
-## What is LibrePods?
+[Build and install](linux-rust/README.md#build-and-install) · [Microphone setup](linux-rust/README.md#high-resolution-airpods-microphone) · [Hearing and transparency](linux-rust/README.md#hearing-and-transparency-controls)
 
-LibrePods unlocks Apple's exclusive AirPods features on non-Apple devices. Get access to noise control modes, adaptive transparency, ear detection, hearing aid, customized transparency mode, battery status, and more - all the premium features you paid for but Apple locked to their ecosystem.
+![LibrePods Audio tab in dark mode with earbud and case battery levels, noise control modes, Conversation Awareness and Personalized Volume](linux-rust/screenshots/audio.png)
 
-## Device Compatibility
+## What's new in this fork
 
-| Status | Device                | Features                                                   |
-| ------ | --------------------- | ---------------------------------------------------------- |
-| ✅      | AirPods Pro (2nd Gen) | Fully supported and tested                                 |
-| ✅      | AirPods Pro (3rd Gen) | Fully supported (except heartrate monitoring)              |
-| ⚠️      | Other AirPods models  | Basic features (battery status, ear detection) should work |
+- **Redesigned desktop app.** Switch between Audio, Controls, and Hearing without scrolling through every setting. The interface adapts to narrow windows and follows your desktop's light or dark theme. The launcher and tray have new icons.
+- **Stem controls.** Press once to play or pause, twice for the next track, or three times for the previous track. Choose which listening modes to cycle through when you press and hold.
+- **High-resolution microphone.** Select the input named after your AirPods while keeping stereo playback. Options include automatic gain, pausing Conversation Awareness during recording, and reconnecting audio if one earbud goes silent afterward. This work builds on [LibrePods PR #655](https://github.com/librepods-org/librepods/pull/655).
+- **Accessibility and listening controls.** Adjust press speed, hold duration, swipe length, tone volume, and Adaptive Audio strength. Available controls depend on your model and firmware.
+- **Hearing and transparency.** Adjust eight transparency bands per ear, link new edits across both ears, and apply or revert changes. The app also exposes Loud Sound Reduction, Conversation Boost, and Hearing Aid adjustments for an existing profile.
+- **Optional Apple Vendor ID spoofing.** Change how the computer identifies itself to Bluetooth devices from Settings. This affects all Bluetooth devices and restarts Bluetooth.
 
-Most features should work with any AirPods. Currently, I've only got AirPods Pro 2 to test with.
+## Screenshots
 
-## Key Features
+| [Controls](linux-rust/screenshots/controls.png) | [Hearing](linux-rust/screenshots/hearing.png) |
+| --- | --- |
+| ![Press speed, swipe length and press-and-hold listening modes](linux-rust/screenshots/controls.png) | ![Light theme showing the eight-band transparency equalizer and left and right ear controls](linux-rust/screenshots/hearing.png) |
 
-- **Noise Control Modes**: Easily switch between noise control modes without having to reach out to your AirPods to long press
-- **Ear Detection**: Controls your music automatically when you put your AirPods in or take them out, and switch to phone speaker when you take them out
-- **Battery Status**: Accurate battery levels
-- **Head Gestures**: Answer calls just by nodding your head
-- **Conversational Awareness**: Volume automatically lowers when you speak
-- **Hearing Aid\***
-- **Customize Transparency Mode\***
-- **Multi-device connectivity\*** (upto 2 devices)
-- **Other customizations**:
-  - Rename your AirPods
-  - Customize long-press actions
-  - Few accessibility features
-  - And more!
+Screenshots show the Linux app with sample device data. Select an image to see it at full size.
 
-See our [pinned issue](https://github.com/kavishdevar/librepods/issues/20) for a complete feature list and roadmap.
+## Other versions
 
-## Platform Support
-
-### Linux
-
-The Linux version runs as a system tray app. Connect your AirPods and enjoy:
-
-- Battery monitoring
-- Automatic Ear detection
-- Conversational Awareness
-- Switching Noise Control modes
-- Device renaming
-
-> [!NOTE]
-> Work in progress, but core functionality is stable and usable.
-
-For installation and detailed info, see the [Linux README](/linux/README.md).
+The [older Qt app](linux/README.md) and the [Android app](android/) are also in this repository. The Android notes below come from the upstream project. For the desktop features shown above, build the app in `linux-rust`.
 
 ### Android
 
@@ -110,11 +81,7 @@ To enable these features, enable App Settings -> `act as Apple Device`.
 
 - If you want the AirPods icon and battery status to show in Android Settings app, install the app as a system app by using the root module.
 
-## Star History
-
-[![Star History Chart](https://api.star-history.com/svg?repos=kavishdevar/librepods&type=Date)](https://star-history.com/#kavishdevar/librepods&Date)
-
-# License
+## License
 
 LibrePods - AirPods liberated from Apple’s ecosystem
 Copyright (C) 2025 LibrePods contributors

@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="tile" x2=".7" y2="1">
+      <stop stop-color="#205371"/><stop offset=".57" stop-color="#102e4a"/><stop offset="1" stop-color="#0a1933"/>
+    </linearGradient>
+    <linearGradient id="wing" x2=".25" y2="1">
+      <stop stop-color="#abffb5"/><stop offset=".48" stop-color="#40eac1"/><stop offset="1" stop-color="#22aced"/>
+    </linearGradient>
+    <linearGradient id="shell" x1=".3" y1=".18" x2=".6" y2="1">
+      <stop stop-color="#fff"/><stop offset=".62" stop-color="#ebf6ff"/><stop offset="1" stop-color="#b3cae3"/>
+    </linearGradient>
+    <linearGradient id="stem">
+      <stop stop-color="#ccdfef"/><stop offset=".36" stop-color="white"/><stop offset="1" stop-color="#bbd1e8"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="11" width="240" height="239" rx="58" fill="#091228" opacity=".3"/>
+  <rect x="8" y="6" width="240" height="240" rx="58" fill="url(#tile)"/>
+  <rect x="9.5" y="7.5" width="237" height="237" rx="56.5" fill="none" stroke="#94dfff" stroke-opacity=".18" stroke-width="3"/>
+  <path fill="url(#wing)" d="M112 135C66 127 36 101 36 55Q36 48 42 53Q63 72 85 81Q84 110 112 123Z
+    M110 170Q51 161 45 113Q44 106 50 111Q74 133 114 143Z
+    M106 205Q66 198 61 161Q60 156 66 160Q84 174 109 178Z"/>
+  <g transform="rotate(9 142 126)">
+    <rect x="122" y="95" width="36" height="122" rx="17" fill="url(#stem)"/>
+    <path d="M123 127L158 137V155L123 144Z" fill="#6684a5" opacity=".25"/>
+    <path d="M125 206H155" stroke="#708aa4" stroke-width="3"/>
+    <path fill="url(#shell)" d="M181 70C167 45 132 35 109 50C85 66 80 100 101 120C114 133 134 138 159 138C149 114 158 86 181 70Z"/>
+    <rect x="107" y="75" width="33" height="12" rx="6" fill="#112940" transform="rotate(18 123 81)"/>
+    <path fill="url(#shell)" d="M189 75C170 84 156 119 169 137C193 153 218 135 220 107C222 90 207 78 189 75Z"/>
+    <ellipse cx="202" cy="113" rx="9" ry="17" transform="rotate(22 202 113)" fill="#132b44"/>
+  </g>
+</svg>

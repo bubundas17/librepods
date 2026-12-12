@@ -1,11 +1,14 @@
 mod bluetooth;
+mod audio;
 mod devices;
 mod ipc;
 mod media_controller;
 mod notify;
 mod single_instance;
+mod shutdown;
 mod ui;
 mod utils;
+mod vendor_id;
 
 use crate::bluetooth::discovery::{find_connected_airpods, find_other_managed_devices};
 use crate::bluetooth::managers::DeviceManagers;
@@ -203,6 +206,26 @@ async fn async_main(
 ) -> bluer::Result<()> {
     let args = Args::parse();
 
+    // Stop the proprietary stream and remove the virtual input before a tray
+    // exit or systemd restart; otherwise a stale silent microphone remains.
+    let cleanup_managers = device_managers.clone();
+    tokio::spawn(async move {
+        use tokio::signal::unix::{signal, SignalKind};
+        let (Ok(mut term), Ok(mut interrupt)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) else {
+            log::error!("Could not register clean shutdown signals");
+            return;
+        };
+        tokio::select! { _ = term.recv() => {}, _ = interrupt.recv() => {} }
+        let cleanup = async {
+            let devices: Vec<_> = cleanup_managers.read().await.values().filter_map(|m| m.get_aacp()).collect();
+            for device in devices { device.disarm_hires_mic().await; }
+        };
+        if tokio::time::timeout(std::time::Duration::from_secs(3), cleanup).await.is_err() {
+            warn!("Timed out cleaning up high-resolution microphone");
+        }
+        std::process::exit(0);
+    });
+
     let mut managed_devices_mac: Vec<String> = Vec::new(); // includes ony non-AirPods. AirPods handled separately.
 
     let devices_path = get_devices_path();
@@ -262,7 +285,7 @@ async fn async_main(
     let tray_handle = Some(ipc::TrayHandle::new(ksni_handle, tray_state(), !args.no_tray && !args.no_tray_icon));
     ipc::set_global(tray_handle.clone().unwrap());
     tokio::spawn(notify::run(tray_handle.as_ref().unwrap().subscribe()));
-    tokio::spawn(media_controller::call_audio_watcher());
+    tokio::spawn(media_controller::call_audio_watcher(device_managers.clone()));
 
     if let Some(listener) = instance_listener {
         tokio::spawn(ipc::serve(
