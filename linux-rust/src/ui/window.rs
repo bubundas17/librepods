@@ -1,5 +1,9 @@
 use crate::bluetooth::aacp::{
     AACPEvent, BatteryComponent, BatteryInfo, BatteryStatus, ControlCommandIdentifiers,
+    HeartRateStatus,
+};
+use crate::bluetooth::heart_rate_store::{
+    self, HeartRatePoint, HeartRateSession, HeartRateStore,
 };
 use crate::bluetooth::managers::DeviceManagers;
 use crate::bluetooth::advanced::Profile;
@@ -7,7 +11,10 @@ use crate::devices::enums::{
     AirPodsNoiseControlMode, AirPodsState, DeviceData, DeviceState, DeviceType, NothingAncMode,
     NothingState,
 };
-use crate::ui::airpods::{airpods_view,Pane};
+use crate::ui::airpods::{
+    airpods_view, ear_activity, EarbudAnimation, EarbudVisual, HeartRateExportView,
+    HeartRateHistorySelection, HeartRateView, MAX_LIVE_GRAPH_POINTS, Pane,
+};
 use crate::ui::messages::BluetoothUIMessage;
 use crate::ui::nothing::nothing_view;
 use crate::utils::{MyTheme, get_app_settings_path, get_devices_path, is_autostart_enabled, set_autostart};
@@ -90,6 +97,8 @@ pub struct App {
     bluetooth_state: BluetoothState,
     paired_devices: HashMap<String, Address>,
     device_states: HashMap<String, DeviceState>,
+    /// Per-device earbud active-state fade animations.
+    ear_animations: HashMap<String, EarbudAnimation>,
     device_managers: Arc<RwLock<HashMap<String, DeviceManagers>>>,
     pending_add_device: Option<(String, Address)>,
     device_type_state: combo_box::State<DeviceType>,
@@ -134,6 +143,26 @@ pub struct App {
     hires_pause_convo: bool,
     hires_pending: bool,
     hires_error: Option<String>,
+    /// Persisted preference: start heart-rate monitoring automatically on connect.
+    heart_rate_enabled: bool,
+    /// Persistent heart-rate history (SQLite writer thread).
+    heart_rate_store: HeartRateStore,
+    /// Recent readings for the live graph, per device.
+    heart_rate_live: HashMap<String, Vec<HeartRatePoint>>,
+    /// Saved sessions shown in the graph picker, newest first.
+    heart_rate_sessions: Vec<HeartRateSession>,
+    heart_rate_selection: HeartRateHistorySelection,
+    /// Downsampled readings for the selected history session.
+    heart_rate_history_samples: Vec<HeartRatePoint>,
+    /// From/to local-time fields for CSV export.
+    heart_rate_export_from: String,
+    heart_rate_export_to: String,
+    /// Whether the user typed a custom bound; untouched bounds follow the
+    /// newest stored sample so new readings are included by default.
+    heart_rate_export_from_custom: bool,
+    heart_rate_export_to_custom: bool,
+    heart_rate_export_pending: bool,
+    heart_rate_export_status: Option<Result<String, String>>,
 }
 
 pub struct BluetoothState {
@@ -153,6 +182,7 @@ pub enum Message {
     WindowOpened(window::Id),
     WindowClosed(window::Id),
     WindowResized(f32),
+    EarbudAnimationTick,
     SelectPane(Pane),
     SelectTab(Tab),
     ThemeSelected(MyTheme),
@@ -169,6 +199,14 @@ pub enum Message {
     /// a stale snapshot from the last render can't overwrite newer values reported
     /// by the device (upstream issue #423).
     AirPodsChanged(String, AirPodsChange),
+    HeartRateSet(String, bool),
+    HeartRateApplied(String, bool, Result<(), String>),
+    HeartRateHistoryRefresh,
+    HeartRateHistorySelected(HeartRateHistorySelection),
+    HeartRateExportFromChanged(String),
+    HeartRateExportToChanged(String),
+    HeartRateExport,
+    HeartRateExportFinished(Result<heart_rate_store::HeartRateExport, String>),
     TrayTextModeChanged(bool), // yes, I know I should add all settings to a struct, but I'm lazy
     StemControlChanged(bool),
     PreferAacChanged(bool),
@@ -311,6 +349,17 @@ impl App {
         // ]);
 
         let device_states = HashMap::new();
+        let heart_rate_sessions =
+            heart_rate_store::load_sessions(heart_rate_store::MAX_SESSIONS);
+        let (heart_rate_export_from, heart_rate_export_to) =
+            heart_rate_store::time_bounds()
+                .map(|(start, end)| {
+                    (
+                        crate::utils::format_local_datetime_input(start),
+                        crate::utils::format_local_datetime_input(end),
+                    )
+                })
+                .unwrap_or_default();
         (
             Self {
                 window,
@@ -346,6 +395,7 @@ impl App {
                 bluetooth_state,
                 paired_devices: HashMap::new(),
                 device_states,
+                ear_animations: HashMap::new(),
                 pending_add_device: None,
                 device_type_state: combo_box::State::new(vec![DeviceType::Nothing]),
                 selected_device_type: None,
@@ -381,6 +431,18 @@ impl App {
                 hires_pending: false,
                 hires_error: None,
                 bluetooth_on: None,
+                heart_rate_enabled: crate::utils::load_heart_rate_enabled(),
+                heart_rate_store: HeartRateStore::open(),
+                heart_rate_live: HashMap::new(),
+                heart_rate_sessions,
+                heart_rate_selection: HeartRateHistorySelection::Live,
+                heart_rate_history_samples: Vec::new(),
+                heart_rate_export_from,
+                heart_rate_export_to,
+                heart_rate_export_from_custom: false,
+                heart_rate_export_to_custom: false,
+                heart_rate_export_pending: false,
+                heart_rate_export_status: None,
             },
             Task::batch(vec![open_task, wait_task]),
         )
@@ -406,6 +468,7 @@ impl App {
                 self.window_width = width;
                 Task::none()
             }
+            Message::EarbudAnimationTick => Task::none(),
             Message::SelectTab(tab) => {
                 self.selected_tab = tab;
                 self.pane = Pane::Audio;
@@ -520,7 +583,18 @@ impl App {
                             .connected_devices
                             .retain(|device| device != &mac);
 
+                        let was_monitoring = matches!(
+                            self.device_states.get(&mac),
+                            Some(DeviceState::AirPods(state))
+                                if state.heart_rate != HeartRateStatus::Inactive
+                        );
+                        self.heart_rate_live.remove(&mac);
+                        if was_monitoring {
+                            self.heart_rate_store.end_session();
+                            self.refresh_heart_rate_history();
+                        }
                         self.device_states.remove(&mac);
+                        self.ear_animations.remove(&mac);
                         // A user-requested reconnect owns the old channel and will
                         // deliver the new settings to this same editor.
                         if !self.advanced.as_ref().is_some_and(|s| s.mac == mac && s.reconnecting) {
@@ -660,6 +734,44 @@ impl App {
                                     self.device_states.get_mut(&mac)
                                 {
                                     state.ear_status = new_status;
+                                }
+                                self.sync_ear_activity(&mac, true);
+                            }
+                            AACPEvent::BudRole(side) => {
+                                if let Some(DeviceState::AirPods(state)) =
+                                    self.device_states.get_mut(&mac)
+                                {
+                                    state.primary_bud = Some(side);
+                                }
+                                self.sync_ear_activity(&mac, true);
+                            }
+                            AACPEvent::HeartRate(status) => {
+                                if let Some(DeviceState::AirPods(state)) =
+                                    self.device_states.get_mut(&mac)
+                                {
+                                    state.heart_rate = status;
+                                }
+                                if status == HeartRateStatus::Inactive {
+                                    self.heart_rate_store.end_session();
+                                    self.heart_rate_live.remove(&mac);
+                                    self.refresh_heart_rate_history();
+                                }
+                            }
+                            AACPEvent::HeartRateReading(sample) => {
+                                let ts_ms = heart_rate_store::now_ms();
+                                self.heart_rate_store.record(&mac, ts_ms, sample);
+                                let live = self.heart_rate_live.entry(mac.clone()).or_default();
+                                let started_new_session = live.is_empty();
+                                live.push(HeartRatePoint {
+                                    ts_ms,
+                                    bpm: sample.bpm,
+                                });
+                                if live.len() > MAX_LIVE_GRAPH_POINTS {
+                                    let excess = live.len() - MAX_LIVE_GRAPH_POINTS;
+                                    live.drain(..excess);
+                                }
+                                if started_new_session {
+                                    self.refresh_heart_rate_history();
                                 }
                             }
                             _ => {}
@@ -822,7 +934,9 @@ impl App {
                         if let Some(case) = state.battery.iter().find(|b| b.component == BatteryComponent::Case) {
                             self.remember_case(&mac, &case);
                         }
-                        self.device_states.insert(mac, DeviceState::AirPods(state));
+                        self.device_states
+                            .insert(mac.clone(), DeviceState::AirPods(state));
+                        self.sync_ear_activity(&mac, false);
                     }
                     Some(_) => debug!("Ignoring snapshot for {}: no longer connected", mac),
                     None => error!("AirPods {} connected but no AACP manager was found", mac),
@@ -877,7 +991,144 @@ impl App {
                 }
                 Task::none()
             }
+            Message::HeartRateSet(mac, enabled) => {
+                self.heart_rate_enabled = enabled;
+                self.save_settings();
+                let managers = Arc::clone(&self.device_managers);
+                let task_mac = mac.clone();
+                Task::perform(
+                    async move {
+                        let aacp = {
+                            let managers = managers.read().await;
+                            managers
+                                .get(&task_mac)
+                                .and_then(|m| m.get_aacp())
+                                .ok_or_else(|| "AirPods are not connected.".to_string())?
+                        };
+                        let result = if enabled {
+                            aacp.start_heart_rate().await
+                        } else {
+                            aacp.stop_heart_rate().await
+                        };
+                        result.map_err(|e| format!("Could not update heart rate monitoring: {e}"))
+                    },
+                    move |result| Message::HeartRateApplied(mac.clone(), enabled, result),
+                )
+            }
+            Message::HeartRateApplied(mac, enabled, result) => {
+                if let Err(error) = result {
+                    error!("Heart rate change failed for {} ({}): {}", mac, if enabled { "start" } else { "stop" }, error);
+                    if enabled {
+                        // The manual enable failed, so don't keep retrying it on reconnect.
+                        if self.heart_rate_enabled {
+                            self.heart_rate_enabled = false;
+                            self.save_settings();
+                        }
+                        if let Some(DeviceState::AirPods(state)) = self.device_states.get_mut(&mac)
+                            && state.heart_rate == HeartRateStatus::Waiting
+                        {
+                            state.heart_rate = HeartRateStatus::Inactive;
+                        }
+                    }
+                }
+                if !enabled {
+                    self.heart_rate_store.end_session();
+                    self.refresh_heart_rate_history();
+                }
+                Task::none()
+            }
+            Message::HeartRateHistoryRefresh => {
+                self.refresh_heart_rate_history();
+                self.refresh_heart_rate_export_bounds();
+                Task::none()
+            }
+            Message::HeartRateHistorySelected(selection) => {
+                match selection {
+                    HeartRateHistorySelection::Live => {
+                        self.heart_rate_selection = HeartRateHistorySelection::Live;
+                        self.heart_rate_history_samples.clear();
+                    }
+                    HeartRateHistorySelection::Session(id) => {
+                        if self.heart_rate_sessions.iter().any(|session| session.id == id) {
+                            let samples = heart_rate_store::load_session_samples(id);
+                            self.heart_rate_history_samples = heart_rate_store::downsample(&samples, 600);
+                            self.heart_rate_selection = HeartRateHistorySelection::Session(id);
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::HeartRateExportFromChanged(value) => {
+                self.heart_rate_export_from = value;
+                self.heart_rate_export_from_custom = true;
+                self.heart_rate_export_status = None;
+                Task::none()
+            }
+            Message::HeartRateExportToChanged(value) => {
+                self.heart_rate_export_to = value;
+                self.heart_rate_export_to_custom = true;
+                self.heart_rate_export_status = None;
+                Task::none()
+            }
+            Message::HeartRateExport => {
+                if self.heart_rate_export_pending {
+                    return Task::none();
+                }
+                self.refresh_heart_rate_export_bounds();
+                let from = match parse_heart_rate_export_bound(
+                    &self.heart_rate_export_from,
+                    false,
+                    "From",
+                ) {
+                    Ok(bound) => bound,
+                    Err(error) => {
+                        self.heart_rate_export_status = Some(Err(error));
+                        return Task::none();
+                    }
+                };
+                let to = match parse_heart_rate_export_bound(
+                    &self.heart_rate_export_to,
+                    true,
+                    "To",
+                ) {
+                    Ok(bound) => bound,
+                    Err(error) => {
+                        self.heart_rate_export_status = Some(Err(error));
+                        return Task::none();
+                    }
+                };
+                if let (Some(from), Some(to)) = (from, to)
+                    && from > to
+                {
+                    self.heart_rate_export_status = Some(Err(
+                        "From time must be before or equal to To time.".to_string(),
+                    ));
+                    return Task::none();
+                }
+                self.heart_rate_export_pending = true;
+                self.heart_rate_export_status = None;
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || heart_rate_store::export_csv(from, to))
+                            .await
+                            .map_err(|e| format!("CSV export failed: {e}"))?
+                    },
+                    Message::HeartRateExportFinished,
+                )
+            }
+            Message::HeartRateExportFinished(result) => {
+                self.heart_rate_export_pending = false;
+                self.heart_rate_export_status = Some(result.map(|export| {
+                    format!(
+                        "Exported {} readings to {}",
+                        export.rows,
+                        export.path.display()
+                    )
+                }));
+                Task::none()
+            }
             Message::StateChanged(mac, state) => {
+                let is_airpods = matches!(state, DeviceState::AirPods(_));
                 self.device_states.insert(mac.clone(), state);
                 // if airpods, update the noise control state combo box based on allow off mode
                 let type_ = self.devices.get(&mac).map(|d| d.type_.clone());
@@ -895,6 +1146,9 @@ impl App {
                         }
                         modes
                     });
+                }
+                if is_airpods {
+                    self.sync_ear_activity(&mac, true);
                 }
                 Task::none()
             }
@@ -1240,11 +1494,62 @@ impl App {
             if self.hires_enabled && self.window.is_some() {
                 iced::time::every(std::time::Duration::from_millis(500)).map(|_| Message::HiResTick)
             } else { Subscription::none() },
+            if self
+                .ear_animations
+                .values()
+                .any(|animation| animation.is_animating(iced::time::Instant::now()))
+            {
+                iced::time::every(std::time::Duration::from_millis(16))
+                    .map(|_| Message::EarbudAnimationTick)
+            } else {
+                Subscription::none()
+            },
         ])
     }
 }
 
 impl App {
+    fn sync_ear_activity(&mut self, mac: &str, animate: bool) {
+        let activity = match self.device_states.get(mac) {
+            Some(DeviceState::AirPods(state)) => ear_activity(&state.ear_status, state.primary_bud),
+            _ => return,
+        };
+        if animate
+            && let Some(animation) = self.ear_animations.get_mut(mac)
+        {
+            animation.retarget(activity, iced::time::Instant::now());
+        } else {
+            self.ear_animations
+                .insert(mac.to_string(), EarbudAnimation::settled(activity));
+        }
+    }
+
+    fn refresh_heart_rate_history(&mut self) {
+        self.heart_rate_sessions =
+            heart_rate_store::load_sessions(heart_rate_store::MAX_SESSIONS);
+        if let HeartRateHistorySelection::Session(id) = self.heart_rate_selection
+            && !self.heart_rate_sessions.iter().any(|session| session.id == id)
+        {
+            self.heart_rate_selection = HeartRateHistorySelection::Live;
+            self.heart_rate_history_samples.clear();
+        }
+    }
+
+    fn refresh_heart_rate_export_bounds(&mut self) {
+        if self.heart_rate_export_from_custom && self.heart_rate_export_to_custom {
+            return;
+        }
+        if let Some((start, end)) = heart_rate_store::time_bounds() {
+            if !self.heart_rate_export_from_custom {
+                self.heart_rate_export_from =
+                    crate::utils::format_local_datetime_input(start);
+            }
+            if !self.heart_rate_export_to_custom {
+                self.heart_rate_export_to = crate::utils::format_local_datetime_input(end);
+            }
+        }
+    }
+
     /// Saves a live case reading (not one the AirPods merely remember).
     fn remember_case(&mut self, mac: &str, case: &BatteryInfo) {
         if case.status == BatteryStatus::Disconnected {
@@ -1288,6 +1593,7 @@ impl App {
             "hires_mic_agc": self.hires_agc,
             "hires_mic_a2dp_reset": self.hires_reset,
             "hires_mic_pause_convo": self.hires_pause_convo,
+            "heart_rate_enabled": self.heart_rate_enabled,
         }));
         debug!("Writing settings to {}: {}", path.display(), settings);
         if let Err(e) = std::fs::write(&path, settings.to_string()) {
@@ -1455,7 +1761,47 @@ impl App {
                             crate::utils::format_age(crate::utils::now_unix().saturating_sub(c.at)),
                         )
                     });
-                    airpods_view(id, devices_list, state, self.pane, self.about_expanded, last_case, self.is_compact(), self.advanced.as_ref(), self.general_message.as_deref(), self.hearing_confirm.as_deref() == Some(id))
+                    let heart_rate = HeartRateView {
+                        live: self
+                            .heart_rate_live
+                            .get(id)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]),
+                        sessions: &self.heart_rate_sessions,
+                        selection: self.heart_rate_selection,
+                        history: &self.heart_rate_history_samples,
+                        export: HeartRateExportView {
+                            from: &self.heart_rate_export_from,
+                            to: &self.heart_rate_export_to,
+                            pending: self.heart_rate_export_pending,
+                            status: self.heart_rate_export_status.as_ref(),
+                        },
+                    };
+                    let now = iced::time::Instant::now();
+                    let earbuds = self
+                        .ear_animations
+                        .get(id)
+                        .map(|animation| animation.visual(now))
+                        .unwrap_or_else(|| {
+                            EarbudVisual::from_activity(ear_activity(
+                                &state.ear_status,
+                                state.primary_bud,
+                            ))
+                        });
+                    airpods_view(
+                        id,
+                        devices_list,
+                        state,
+                        earbuds,
+                        self.pane,
+                        self.about_expanded,
+                        last_case,
+                        self.is_compact(),
+                        self.advanced.as_ref(),
+                        self.general_message.as_deref(),
+                        self.hearing_confirm.as_deref() == Some(id),
+                        heart_rate,
+                    )
                 }
                 _ if self.advanced.as_ref().is_some_and(|ui| ui.mac == id && ui.reconnecting) => {
                     centered("Reconnecting to load hearing and transparency controls…")
@@ -2032,8 +2378,24 @@ async fn airpods_snapshot(
         personalized_volume_enabled: flag(ControlCommandIdentifiers::AdaptiveVolumeConfig),
         allow_off_mode: allow_off,
         ear_status: state.ear_detection_status.clone(),
+        primary_bud: state.primary_bud,
+        heart_rate: state.heart_rate_status,
         control_values: state.control_command_status_list.iter().map(|s| (s.identifier, s.value.clone())).collect(),
     })
+}
+
+fn parse_heart_rate_export_bound(
+    input: &str,
+    end_of_minute: bool,
+    label: &str,
+) -> Result<Option<i64>, String> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Ok(None);
+    }
+    crate::utils::parse_local_datetime_input(input, end_of_minute)
+        .map(Some)
+        .ok_or_else(|| format!("Invalid {label} time. Use YYYY-MM-DD HH:MM (local time)."))
 }
 
 /// Overwrites the keys in `update` inside `settings`, leaving other keys alone.
@@ -2094,7 +2456,7 @@ async fn wait_for_message(ui_rx: Arc<Mutex<UnboundedReceiver<BluetoothUIMessage>
 
 #[cfg(test)]
 mod tests {
-    use super::merge_settings;
+    use super::{merge_settings, parse_heart_rate_export_bound};
     use serde_json::json;
 
     #[test]
@@ -2102,5 +2464,18 @@ mod tests {
         let mut settings = json!({"theme": "Dark", "future_option": 42});
         merge_settings(&mut settings, json!({"theme": "System", "stem_control": true}));
         assert_eq!(settings, json!({"theme": "System", "stem_control": true, "future_option": 42}));
+    }
+
+    #[test]
+    fn export_bounds_accept_blank_valid_and_reject_invalid() {
+        assert_eq!(parse_heart_rate_export_bound("", false, "From").unwrap(), None);
+        let from = parse_heart_rate_export_bound("2026-12-16 08:05", false, "From")
+            .unwrap()
+            .unwrap();
+        let to = parse_heart_rate_export_bound("2026-12-16 08:05", true, "To")
+            .unwrap()
+            .unwrap();
+        assert_eq!(to - from, 59_999);
+        assert!(parse_heart_rate_export_bound("16/12/2026", false, "From").is_err());
     }
 }

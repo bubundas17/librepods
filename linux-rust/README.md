@@ -5,7 +5,7 @@ Feel free to use and modify it under the [AGPL-3.0 license](../LICENSE).
 
 [Compare feature availability and defaults with official LibrePods](../README.md#feature-availability)
 
-![Audio overview with sample battery levels and listening modes](screenshots/audio.png)
+![Audio overview with ear status, battery levels, listening modes and heart-rate monitoring](screenshots/audio.png)
 
 ## Build and install
 
@@ -39,7 +39,36 @@ Open **Controls → Press and Hold** on the device page to select at least
 two modes. The Controls tab also includes press timing and volume swipe
 options when the AirPods report support for them.
 
-![Controls tab with sample press and swipe settings](screenshots/controls.png)
+![Controls tab with press, swipe and accessibility settings](screenshots/controls.png)
+
+## Heart rate and ear status
+
+Turn on **Heart rate monitoring** in the **Audio** tab to stream readings
+from supported AirPods, such as AirPods Pro 3. The card shows **Waiting**
+until the first sample arrives, then displays the live BPM. The setting is
+saved, so monitoring starts automatically after an app restart and whenever
+the AirPods reconnect while the setting is on. Turn it off to stop the stream.
+The stream also pauses when the AirPods disconnect and resumes on reconnect,
+and it automatically re-arms after both earbuds are taken out and put back in.
+
+The card graphs the last minute of live readings and lets you pick any past
+monitoring session from the dropdown. Hover over the graph to see a reading
+and its time. Every validated reading is saved locally in
+`~/.local/share/librepods/heart-rate.sqlite3` (`sessions` and `samples`
+tables). Readings are recorded while monitoring is on and LibrePods is
+running, and the history is kept across app restarts.
+
+Use **Export CSV** in the same card to export readings for a local time range.
+Enter **From** and **To** as `YYYY-MM-DD HH:MM` (a date alone also works) and
+leave a field blank for no limit; the end minute is included. The CSV is saved
+to Downloads as `librepods-heart-rate-YYYYMMDD-HHMMSS.csv` with local and Unix
+timestamps, session ID, device address, BPM, and confidence.
+
+The overview status and illustration track each ear separately. When one bud
+is out of the ear or in the case, the status names it (for example
+**left in ear, right out of ear**) and that bud smoothly fades and dips out of
+the active state in the paired earbud illustration. Moving it back into the ear
+animates it back to full brightness.
 
 ## High-resolution AirPods microphone
 
@@ -80,7 +109,7 @@ Select your AirPods in the sidebar. **Audio** shows battery levels and listening
 modes. **Controls** groups press, swipe and accessibility options. **Hearing**
 loads the equalizers the first time you open it. Use **Reload** to refresh.
 
-![Hearing tab with sample transparency levels](screenshots/hearing.png)
+![Hearing tab with transparency equalizer and hearing aid adjustments](screenshots/hearing.png)
 
 **Customize transparency** has an eight-band equalizer. Its bands
 are numbered because their frequencies have not been confirmed. The **Hearing

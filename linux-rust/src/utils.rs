@@ -47,6 +47,12 @@ pub fn load_hires_setting(key: &str, default: bool) -> bool {
         .unwrap_or(default)
 }
 
+/// Whether heart-rate monitoring should start automatically whenever AirPods
+/// connect. Saved from the Heart rate toggle in the Audio tab.
+pub fn load_heart_rate_enabled() -> bool {
+    load_hires_setting("heart_rate_enabled", false)
+}
+
 pub fn get_app_settings_path() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_default();
 
@@ -305,6 +311,31 @@ mod tests {
     }
 
     #[test]
+    fn parses_and_formats_local_export_times() {
+        use super::{
+            format_local_datetime_input, format_local_datetime_seconds, parse_local_datetime_input,
+        };
+        let start = parse_local_datetime_input("2026-12-16 08:05", false).unwrap();
+        assert_eq!(format_local_datetime_input(start), "2026-12-16 08:05");
+        assert_eq!(format_local_datetime_seconds(start), "2026-12-16 08:05:00");
+
+        let end = parse_local_datetime_input("2026-12-16 08:05", true).unwrap();
+        assert_eq!(end - start, 59_999);
+
+        let exact = parse_local_datetime_input("2026-12-16T08:05:30", true).unwrap();
+        assert_eq!(format_local_datetime_seconds(exact), "2026-12-16 08:05:30");
+
+        let day_start = parse_local_datetime_input("2026-12-16", false).unwrap();
+        let day_end = parse_local_datetime_input("2026-12-16", true).unwrap();
+        assert_eq!(format_local_datetime_input(day_start), "2026-12-16 00:00");
+        assert_eq!(format_local_datetime_input(day_end), "2026-12-16 23:59");
+
+        assert_eq!(parse_local_datetime_input("2026-02-30 10:00", false), None);
+        assert_eq!(parse_local_datetime_input("2026-12-16 24:00", false), None);
+        assert_eq!(parse_local_datetime_input("not a date", false), None);
+    }
+
+    #[test]
     fn formats_ages() {
         use super::format_age;
         assert_eq!(format_age(0), "just now");
@@ -425,6 +456,218 @@ pub fn now_unix() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+fn local_tm(ts_ms: i64) -> Option<libc::tm> {
+    let seconds = ts_ms.div_euclid(1000) as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: `seconds` is valid and `tm` is a live, writable struct.
+    let result = unsafe { libc::localtime_r(&seconds, &mut tm) };
+    (!result.is_null()).then_some(tm)
+}
+
+/// Local wall-clock time as "HH:MM:SS".
+pub fn format_local_clock(ts_ms: i64) -> String {
+    match local_tm(ts_ms) {
+        Some(tm) => format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec),
+        None => "--:--:--".to_string(),
+    }
+}
+
+/// Local wall-clock time as "HH:MM".
+pub fn format_local_short_clock(ts_ms: i64) -> String {
+    match local_tm(ts_ms) {
+        Some(tm) => format!("{:02}:{:02}", tm.tm_hour, tm.tm_min),
+        None => "--:--".to_string(),
+    }
+}
+
+/// Local date and time as "Dec 16 14:05".
+pub fn format_local_datetime(ts_ms: i64) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    match local_tm(ts_ms) {
+        Some(tm) => {
+            let month = MONTHS
+                .get(tm.tm_mon as usize)
+                .copied()
+                .unwrap_or("???");
+            format!(
+                "{} {} {:02}:{:02}",
+                month,
+                tm.tm_mday,
+                tm.tm_hour,
+                tm.tm_min
+            )
+        }
+        None => "-- --:--".to_string(),
+    }
+}
+
+/// Local date and time as "YYYY-MM-DD HH:MM", for export range fields.
+pub fn format_local_datetime_input(ts_ms: i64) -> String {
+    match local_tm(ts_ms) {
+        Some(tm) => format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min
+        ),
+        None => String::new(),
+    }
+}
+
+/// Local date and time as "YYYY-MM-DD HH:MM:SS", for exported CSV rows.
+pub fn format_local_datetime_seconds(ts_ms: i64) -> String {
+    match local_tm(ts_ms) {
+        Some(tm) => format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec
+        ),
+        None => String::new(),
+    }
+}
+
+/// Compact local timestamp for generated export filenames.
+pub fn format_local_file_stamp(ts_ms: i64) -> String {
+    match local_tm(ts_ms) {
+        Some(tm) => format!(
+            "{:04}{:02}{:02}-{:02}{:02}{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec
+        ),
+        None => "export".to_string(),
+    }
+}
+
+fn parse_number_part(part: &str, max_digits: usize) -> Option<i32> {
+    if part.is_empty()
+        || part.len() > max_digits
+        || !part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    part.parse().ok()
+}
+
+/// Parses a local date/time entered in the export fields. Accepts
+/// `YYYY-MM-DD`, `YYYY-MM-DD HH:MM`, and `YYYY-MM-DD HH:MM:SS` (a `T` between
+/// date and time also works). When `end_of_minute` is true and no seconds were
+/// given, the result is the last millisecond of that minute so an inclusive
+/// "to" range covers the whole minute.
+pub fn parse_local_datetime_input(input: &str, end_of_minute: bool) -> Option<i64> {
+    let normalized = input.trim().replace('T', " ");
+    let mut parts = normalized.split_whitespace();
+    let date = parts.next()?;
+    let time = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+
+    let mut date_parts = date.split('-');
+    let year = parse_number_part(date_parts.next()?, 4)?;
+    let month = parse_number_part(date_parts.next()?, 2)?;
+    let day = parse_number_part(date_parts.next()?, 2)?;
+    if date_parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+
+    let (hour, minute, second, extend_to_minute) = match time {
+        Some(time) => {
+            let mut time_parts = time.split(':');
+            let hour = parse_number_part(time_parts.next()?, 2)?;
+            let minute = parse_number_part(time_parts.next()?, 2)?;
+            let seconds_part = time_parts.next();
+            if time_parts.next().is_some() {
+                return None;
+            }
+            let (second, has_seconds) = match seconds_part {
+                Some(seconds) => (parse_number_part(seconds, 2)?, true),
+                None => (0, false),
+            };
+            if hour > 23 || minute > 59 || second > 59 {
+                return None;
+            }
+            (hour, minute, second, end_of_minute && !has_seconds)
+        }
+        None if end_of_minute => (23, 59, 59, false),
+        None => (0, 0, 0, false),
+    };
+
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    tm.tm_year = year - 1900;
+    tm.tm_mon = month - 1;
+    tm.tm_mday = day;
+    tm.tm_hour = hour;
+    tm.tm_min = minute;
+    tm.tm_sec = second;
+    tm.tm_isdst = -1;
+    // SAFETY: `tm` is a valid, initialized local-time structure.
+    let timestamp = unsafe { libc::mktime(&mut tm) };
+    if timestamp == -1 {
+        return None;
+    }
+
+    // mktime normalizes impossible dates (like Feb 30) or DST gaps; reject
+    // anything that did not round-trip to the requested calendar values.
+    let mut check: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: `timestamp` and `check` are valid and distinct.
+    if unsafe { libc::localtime_r(&timestamp, &mut check) }.is_null()
+        || check.tm_year != year - 1900
+        || check.tm_mon != month - 1
+        || check.tm_mday != day
+        || check.tm_hour != hour
+        || check.tm_min != minute
+        || check.tm_sec != second
+    {
+        return None;
+    }
+
+    let mut ts_ms = (timestamp as i64).checked_mul(1000)?;
+    if extend_to_minute {
+        ts_ms = ts_ms.checked_add(59_999)?;
+    }
+    Some(ts_ms)
+}
+
+/// Default folder for CSV exports, honoring XDG user dirs (`~/Downloads`).
+pub fn get_download_dir() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_default();
+    if let Ok(dir) = std::env::var("XDG_DOWNLOAD_DIR")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir);
+    }
+
+    let config_dir = std::env::var("XDG_CONFIG_HOME")
+        .unwrap_or_else(|_| format!("{home}/.config"));
+    if let Ok(contents) = std::fs::read_to_string(PathBuf::from(config_dir).join("user-dirs.dirs")) {
+        for line in contents.lines() {
+            let Some(value) = line.trim().strip_prefix("XDG_DOWNLOAD_DIR=") else {
+                continue;
+            };
+            let value = value.trim().trim_matches('"');
+            if let Some(relative) = value.strip_prefix("$HOME/") {
+                return PathBuf::from(&home).join(relative);
+            }
+            if !value.is_empty() && value != "$HOME" {
+                return PathBuf::from(value);
+            }
+        }
+    }
+    PathBuf::from(home).join("Downloads")
 }
 
 /// "just now", "5 min ago", "3 h ago", "2 days ago".

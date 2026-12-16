@@ -71,6 +71,11 @@ impl AirPodsDevice {
             error!("Failed to request notifications: {}", e);
         }
 
+        info!("Requesting primary bud role");
+        if let Err(e) = aacp_manager.send_bud_role_request().await {
+            debug!("Failed to request bud role: {}", e);
+        }
+
         info!("sending some packet");
         if let Err(e) = aacp_manager.send_some_packet().await {
             error!("Failed to send some packet: {}", e);
@@ -288,6 +293,27 @@ impl AirPodsDevice {
                         ));
                         debug!("Sent ControlCommand event to UI");
                     }
+                    AACPEvent::BudRole(side) => {
+                        debug!("Received BudRole event: {:?}", side);
+                        let _ = ui_tx_clone.send(BluetoothUIMessage::AACPUIEvent(
+                            mac_address.to_string(),
+                            event_clone,
+                        ));
+                    }
+                    AACPEvent::HeartRate(status) => {
+                        debug!("Received HeartRate event: {:?}", status);
+                        let _ = ui_tx_clone.send(BluetoothUIMessage::AACPUIEvent(
+                            mac_address.to_string(),
+                            event_clone,
+                        ));
+                    }
+                    AACPEvent::HeartRateReading(sample) => {
+                        debug!("Received HeartRateReading event: {:?}", sample);
+                        let _ = ui_tx_clone.send(BluetoothUIMessage::AACPUIEvent(
+                            mac_address.to_string(),
+                            event_clone,
+                        ));
+                    }
                     AACPEvent::ConversationalAwareness(status) => {
                         debug!("Received ConversationalAwareness event: {}", status);
                         let controller = mc_clone.lock().await;
@@ -383,6 +409,16 @@ impl AirPodsDevice {
                 }
             }
         });
+
+        // Resume heart-rate monitoring when it was left on in the app settings.
+        // Doing this here covers app startup, already-connected AirPods, and
+        // automatic reconnects without requiring the window to be open.
+        if crate::utils::load_heart_rate_enabled() {
+            info!("Heart rate monitoring is enabled in settings; starting automatically");
+            if let Err(e) = aacp_manager.start_heart_rate().await {
+                error!("Failed to start heart rate monitoring automatically: {}", e);
+            }
+        }
 
         AirPodsDevice {
             mac_address,

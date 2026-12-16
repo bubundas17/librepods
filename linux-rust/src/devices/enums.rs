@@ -1,4 +1,4 @@
-use crate::bluetooth::aacp::BatteryInfo;
+use crate::bluetooth::aacp::{BatteryInfo, BudSide, HeartRateStatus};
 use crate::devices::airpods::AirPodsInformation;
 use crate::devices::nothing::NothingInformation;
 use iced::widget::combo_box;
@@ -60,6 +60,9 @@ pub struct AirPodsState {
     pub battery: Vec<BatteryInfo>,
     /// Per bud (primary first), as last reported by the AirPods.
     pub ear_status: Vec<crate::bluetooth::aacp::EarDetectionStatus>,
+    /// Which physical bud is primary; determines left/right for `ear_status`.
+    pub primary_bud: Option<BudSide>,
+    pub heart_rate: HeartRateStatus,
     pub control_values: std::collections::HashMap<crate::bluetooth::aacp::ControlCommandIdentifiers, Vec<u8>>,
 }
 

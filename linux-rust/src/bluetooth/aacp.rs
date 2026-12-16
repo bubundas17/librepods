@@ -1,9 +1,10 @@
+use crate::bluetooth::heart_rate::{HeartRateDecoder, HrSample};
 use crate::devices::airpods::AirPodsInformation;
 use crate::devices::enums::{DeviceData, DeviceInformation, DeviceType};
 use crate::utils::get_devices_path;
 use bluer::{
     Address, AddressType, Error, Result,
-    l2cap::{SeqPacket, Socket, SocketAddr},
+    l2cap::{Security, SecurityLevel, SeqPacket, Socket, SocketAddr},
 };
 use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
@@ -19,9 +20,27 @@ use tokio::time::{Instant, sleep};
 const PSM: u16 = 0x1001;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
+/// AirPods only publish RTBuddy service descriptors that fit in the advertised
+/// L2CAP receive MTU. BlueZ defaults to 672 bytes, which hides the ~920-byte
+/// heart-rate descriptor; Android/Fluoride advertises 1691 bytes.
+const L2CAP_RECV_MTU: u16 = 1691;
+/// Re-send the enable + stream start while waiting for the first reading. The
+/// RTBuddy sensor engine can ignore commands for a while on a cold channel.
+const HEART_RATE_SAMPLE_TIMEOUT: Duration = Duration::from_secs(12);
+const HEART_RATE_RETRY_ATTEMPTS: u32 = 4;
 const HEADER_BYTES: [u8; 4] = [0x04, 0x00, 0x04, 0x00];
 const AACP_START_AUDIO: [u8; 19] = [0x04, 0x00, 0x04, 0x00, 0x58, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x01, 0x82, 0x00, 0x00, 0x00, 0x04, 0x96, 0x00];
 const AACP_STOP_AUDIO: [u8; 12] = [0x04, 0x00, 0x04, 0x00, 0x58, 0x00, 0x00, 0x00, 0x02, 0x00, 0x03, 0x01];
+const HEART_RATE_CONNECT_SERVICE_0: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x03, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+const HEART_RATE_CAPABILITIES_SERVICE_0: [u8; 7] = [0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00];
+const HEART_RATE_CONNECT_SERVICE_4: [u8; 16] = [
+    0x00, 0x00, 0x04, 0x00, 0x01, 0x00, 0x03, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+const HEART_RATE_CAPABILITIES_SERVICE_4: [u8; 7] = [0x04, 0x00, 0x04, 0x00, 0x01, 0x00, 0x00];
 
 pub mod opcodes {
     pub const SET_FEATURE_FLAGS: u8 = 0x4D;
@@ -29,6 +48,8 @@ pub mod opcodes {
     pub const BATTERY_INFO: u8 = 0x04;
     pub const CONTROL_COMMAND: u8 = 0x09;
     pub const EAR_DETECTION: u8 = 0x06;
+    pub const BUD_ROLE_REQUEST: u8 = 0x07;
+    pub const BUD_ROLE: u8 = 0x08;
     pub const CONVERSATION_AWARENESS: u8 = 0x4B;
     pub const INFORMATION: u8 = 0x1D;
     pub const RENAME: u8 = 0x1A;
@@ -41,6 +62,7 @@ pub mod opcodes {
     pub const SMART_ROUTING: u8 = 0x10;
     pub const SMART_ROUTING_RESP: u8 = 0x11;
     pub const SEND_CONNECTED_MAC: u8 = 0x14;
+    pub const BUDDY_COMMAND: u8 = 0x17;
     pub const HEADTRACKING: u8 = 0x17;
     pub const TIPI_3: u8 = 0x0C;
 }
@@ -269,6 +291,27 @@ pub enum EarDetectionStatus {
     Disconnected = 0x03,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BudSide {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeartRateStatus {
+    Inactive,
+    Waiting,
+    Active(u8),
+}
+
+/// RTBuddy descriptor for sensor data packets (little-endian on the wire).
+const RTBUDDY_DESCRIPTOR_SENSOR_DATA_WX: u32 = 0x0010_0000;
+/// Sensor services used to set the heart-rate report interval. Newer firmware
+/// answers 84 as HEARTRATEv2, older firmware uses 19; both are sent and the
+/// wrong one is ignored/NAKed harmlessly.
+const SENSOR_SERVICE_HEARTRATE: u8 = 19;
+const SENSOR_SERVICE_HEARTRATE_COMMAND: u8 = 84;
+
 impl AudioSourceType {
     fn from_u8(value: u8) -> Option<Self> {
         match value {
@@ -306,6 +349,11 @@ pub enum AACPEvent {
     BatteryInfo(Vec<BatteryInfo>),
     ControlCommand(ControlCommandStatus),
     EarDetection(Vec<EarDetectionStatus>, Vec<EarDetectionStatus>),
+    BudRole(BudSide),
+    HeartRate(HeartRateStatus),
+    /// A validated reading with its confidence byte, for history logging and
+    /// graphs. Sent right after the matching `HeartRate(Active)` event.
+    HeartRateReading(HrSample),
     ConversationalAwareness(u8),
     ProximityKeys(Vec<(u8, Vec<u8>)>),
     AudioSource(AudioSource),
@@ -344,6 +392,13 @@ pub struct AACPManagerState {
     pub conversational_awareness_status: u8,
     pub old_ear_detection_status: Vec<EarDetectionStatus>,
     pub ear_detection_status: Vec<EarDetectionStatus>,
+    /// Which physical bud is currently primary; ear packets list the primary
+    /// bud's status first.
+    pub primary_bud: Option<BudSide>,
+    pub heart_rate_status: HeartRateStatus,
+    pub heart_rate_generation: u64,
+    pub heart_rate_decoder: HeartRateDecoder,
+    pub buddy_sequence: u32,
     event_tx: Option<mpsc::UnboundedSender<AACPEvent>>,
     pub devices: HashMap<String, DeviceData>,
     pub airpods_mac: Option<Address>,
@@ -368,6 +423,11 @@ impl AACPManagerState {
             conversational_awareness_status: 0,
             old_ear_detection_status: Vec::new(),
             ear_detection_status: Vec::new(),
+            primary_bud: None,
+            heart_rate_status: HeartRateStatus::Inactive,
+            heart_rate_generation: 0,
+            heart_rate_decoder: HeartRateDecoder::new(),
+            buddy_sequence: 0,
             event_tx: None,
             devices,
             airpods_mac: None,
@@ -465,6 +525,159 @@ impl AACPManager {
         if let Some(tx) = &state.event_tx { let _ = tx.send(AACPEvent::ControlCommand(status)); }
     }
 
+    async fn next_buddy_sequence(&self) -> u32 {
+        let mut state = self.state.lock().await;
+        let sequence = state.buddy_sequence;
+        state.buddy_sequence = (sequence + 1) & 0x7fff_ffff;
+        sequence
+    }
+
+    async fn send_heart_rate_interval(&self, interval: Duration) -> Result<()> {
+        let configuration = interval_configuration(interval);
+        for (index, service) in [
+            SENSOR_SERVICE_HEARTRATE_COMMAND,
+            SENSOR_SERVICE_HEARTRATE,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if index > 0 {
+                sleep(Duration::from_millis(120)).await;
+            }
+            let sequence = self.next_buddy_sequence().await;
+            let data = build_sensor_service_setting_data(sequence, service, &configuration);
+            self.send_data_packet(&data).await?;
+        }
+        Ok(())
+    }
+
+    async fn initialize_heart_rate_session(&self) -> Result<()> {
+        let frames: [(&[u8], u64); 4] = [
+            (&HEART_RATE_CONNECT_SERVICE_0, 180),
+            (&HEART_RATE_CAPABILITIES_SERVICE_0, 220),
+            (&HEART_RATE_CONNECT_SERVICE_4, 180),
+            (&HEART_RATE_CAPABILITIES_SERVICE_4, 220),
+        ];
+        for (frame, delay_ms) in frames {
+            self.send_packet(frame).await?;
+            sleep(Duration::from_millis(delay_ms)).await;
+        }
+        self.send_control_command(ControlCommandIdentifiers::HrmState, &[1])
+            .await?;
+        sleep(Duration::from_millis(120)).await;
+        Ok(())
+    }
+
+    fn spawn_heart_rate_retries(&self, generation: u64) {
+        let manager = self.clone();
+        self.runtime.spawn(async move {
+            for attempt in 2..=HEART_RATE_RETRY_ATTEMPTS {
+                sleep(HEART_RATE_SAMPLE_TIMEOUT).await;
+                let still_waiting = {
+                    let state = manager.state.lock().await;
+                    state.heart_rate_generation == generation
+                        && state.heart_rate_status == HeartRateStatus::Waiting
+                };
+                if !still_waiting {
+                    return;
+                }
+                info!(
+                    "Heart rate: no reading yet, retrying enable ({}/{})",
+                    attempt, HEART_RATE_RETRY_ATTEMPTS
+                );
+                if let Err(e) = manager.initialize_heart_rate_session().await {
+                    warn!("Heart rate retry enable failed: {}", e);
+                    return;
+                }
+                if let Err(e) = manager
+                    .send_heart_rate_interval(Duration::from_secs(1))
+                    .await
+                {
+                    warn!("Heart rate retry start failed: {}", e);
+                    return;
+                }
+            }
+        });
+    }
+
+    pub async fn start_heart_rate(&self) -> Result<()> {
+        self.state.lock().await.heart_rate_decoder.reset();
+        self.initialize_heart_rate_session().await?;
+        self.send_heart_rate_interval(Duration::from_secs(1)).await?;
+        let generation = {
+            let mut state = self.state.lock().await;
+            state.heart_rate_status = HeartRateStatus::Waiting;
+            state.heart_rate_generation = state.heart_rate_generation.wrapping_add(1);
+            let generation = state.heart_rate_generation;
+            if let Some(ref tx) = state.event_tx {
+                let _ = tx.send(AACPEvent::HeartRate(HeartRateStatus::Waiting));
+            }
+            generation
+        };
+        info!("Started heart rate monitoring");
+        self.spawn_heart_rate_retries(generation);
+        Ok(())
+    }
+
+    pub async fn stop_heart_rate(&self) -> Result<()> {
+        self.send_heart_rate_interval(Duration::ZERO).await?;
+        let mut state = self.state.lock().await;
+        state.heart_rate_status = HeartRateStatus::Inactive;
+        state.heart_rate_generation = state.heart_rate_generation.wrapping_add(1);
+        state.heart_rate_decoder.reset();
+        if let Some(ref tx) = state.event_tx {
+            let _ = tx.send(AACPEvent::HeartRate(HeartRateStatus::Inactive));
+        }
+        info!("Stopped heart rate monitoring");
+        Ok(())
+    }
+
+    /// Re-enables the sensor stream after every earbud has left the ear. The
+    /// firmware stops reporting when both buds are removed, so reinserting
+    /// them requires the same sequence as toggling monitoring off and on.
+    async fn rearm_heart_rate(&self) -> Result<()> {
+        let generation = {
+            let mut state = self.state.lock().await;
+            if state.heart_rate_status == HeartRateStatus::Inactive {
+                return Ok(());
+            }
+            state.heart_rate_status = HeartRateStatus::Waiting;
+            state.heart_rate_decoder.reset();
+            state.heart_rate_generation = state.heart_rate_generation.wrapping_add(1);
+            let generation = state.heart_rate_generation;
+            if let Some(ref tx) = state.event_tx {
+                let _ = tx.send(AACPEvent::HeartRate(HeartRateStatus::Waiting));
+            }
+            generation
+        };
+
+        let result = async {
+            self.send_heart_rate_interval(Duration::ZERO).await?;
+            self.initialize_heart_rate_session().await?;
+            self.send_heart_rate_interval(Duration::from_secs(1)).await
+        }
+        .await;
+        let rearmed = result.is_ok();
+
+        if let Err(e) = result {
+            warn!("Heart rate re-arm failed after earbud reinsertion: {}", e);
+        }
+
+        let still_waiting = {
+            let state = self.state.lock().await;
+            state.heart_rate_generation == generation
+                && state.heart_rate_status == HeartRateStatus::Waiting
+        };
+        if !still_waiting {
+            return Ok(());
+        }
+        if rearmed {
+            info!("Re-armed heart rate monitoring after earbud reinsertion");
+        }
+        self.spawn_heart_rate_retries(generation);
+        Ok(())
+    }
+
     pub async fn take_audio_channel(&self) -> mpsc::Receiver<Vec<u8>> {
         let (tx, rx) = mpsc::channel(256);
         self.state.lock().await.audio_tx = Some(tx);
@@ -481,6 +694,11 @@ impl AACPManager {
         {
             let mut state = self.state.lock().await;
             state.airpods_mac = Some(addr);
+            state.primary_bud = None;
+            state.heart_rate_status = HeartRateStatus::Inactive;
+            state.heart_rate_generation = state.heart_rate_generation.wrapping_add(1);
+            state.heart_rate_decoder.reset();
+            state.buddy_sequence = 0;
         }
 
         let socket = match Socket::new_seq_packet() {
@@ -490,6 +708,26 @@ impl AACPManager {
                 return;
             }
         };
+        match socket.l2cap_opts() {
+            Ok(mut opts) => {
+                opts.imtu = L2CAP_RECV_MTU;
+                if let Err(e) = socket.set_l2cap_opts(&opts) {
+                    warn!(
+                        "Could not set L2CAP receive MTU to {}: {}",
+                        L2CAP_RECV_MTU, e
+                    );
+                }
+            }
+            Err(e) => warn!("Could not read L2CAP socket options: {}", e),
+        }
+        // Match Android's authenticated + encrypted AAP channel. On Linux an
+        // unencrypted AAP socket can suppress the notification stream (#617).
+        if let Err(e) = socket.set_security(Security {
+            level: SecurityLevel::Medium,
+            key_size: 0,
+        }) {
+            warn!("Could not request authenticated/encrypted L2CAP link: {}", e);
+        }
 
         let seq_packet =
             match tokio::time::timeout(CONNECT_TIMEOUT, socket.connect(target_sa)).await {
@@ -527,6 +765,15 @@ impl AACPManager {
         }
 
         info!("L2CAP connection established with {}", addr);
+        if let Ok(opts) = seq_packet.as_ref().as_ref().l2cap_opts() {
+            info!(
+                "L2CAP MTU negotiated: send={}, receive={}",
+                opts.omtu, opts.imtu
+            );
+        }
+        if let Ok(security) = seq_packet.as_ref().as_ref().security() {
+            info!("L2CAP link security: {:?}", security.level);
+        }
 
         let (tx, rx) = mpsc::channel(128);
 
@@ -601,6 +848,24 @@ impl AACPManager {
     }
 
     pub async fn receive_packet(&self, packet: &[u8]) {
+        {
+            let mut state = self.state.lock().await;
+            if state.heart_rate_status != HeartRateStatus::Inactive {
+                let sample = state.heart_rate_decoder.feed(packet).into_iter().last();
+                if let Some(sample) = sample {
+                    let status = HeartRateStatus::Active(sample.bpm as u8);
+                    state.heart_rate_status = status;
+                    if let Some(ref tx) = state.event_tx {
+                        let _ = tx.send(AACPEvent::HeartRate(status));
+                        let _ = tx.send(AACPEvent::HeartRateReading(sample));
+                    }
+                    debug!(
+                        "Received heart rate: {} bpm (confidence {})",
+                        sample.bpm, sample.confidence
+                    );
+                }
+            }
+        }
         if !packet.starts_with(&HEADER_BYTES) {
             debug!(
                 "Received packet does not start with expected header: {}",
@@ -682,6 +947,31 @@ impl AACPManager {
                     );
                 }
             }
+            opcodes::BUD_ROLE => {
+                // The role byte sits after the 4-byte header, opcode and its pad byte.
+                let Some(&role) = packet.get(6) else {
+                    error!("Bud Role packet too short: {}", hex::encode(packet));
+                    return;
+                };
+                let side = match role {
+                    0x01 => BudSide::Left,
+                    0x02 => BudSide::Right,
+                    other => {
+                        debug!("Unknown primary bud role: {:#04x}", other);
+                        return;
+                    }
+                };
+                let mut state = self.state.lock().await;
+                state.primary_bud = Some(side);
+                if let Some(ref tx) = state.event_tx {
+                    let _ = tx.send(AACPEvent::BudRole(side));
+                }
+                info!("Primary bud is {:?}", side);
+            }
+            opcodes::BUDDY_COMMAND => {
+                // Heart-rate reports are decoded at the top of receive_packet so
+                // frames split across chunks are reassembled too.
+            }
             opcodes::EAR_DETECTION => {
                 // Bounds-check: release builds abort on panic, so a short packet
                 // would take down the whole app.
@@ -710,24 +1000,41 @@ impl AACPManager {
                         EarDetectionStatus::OutOfEar
                     }
                 });
-                let mut state = self.state.lock().await;
-                state.old_ear_detection_status = state.ear_detection_status.clone();
-                state.ear_detection_status = statuses.clone();
-
-                if let Some(ref tx) = state.event_tx {
-                    debug!(
-                        "Sending Ear Detection event: old: {:?}, new: {:?}",
-                        state.old_ear_detection_status, statuses
+                let rearm_heart_rate = {
+                    let mut state = self.state.lock().await;
+                    let old_statuses = state.ear_detection_status.clone();
+                    state.old_ear_detection_status = old_statuses.clone();
+                    state.ear_detection_status = statuses.clone();
+                    let rearm = should_rearm_heart_rate(
+                        &old_statuses,
+                        &statuses,
+                        state.heart_rate_status,
                     );
-                    let _ = tx.send(AACPEvent::EarDetection(
-                        state.old_ear_detection_status.clone(),
-                        statuses,
-                    ));
+
+                    if let Some(ref tx) = state.event_tx {
+                        debug!(
+                            "Sending Ear Detection event: old: {:?}, new: {:?}",
+                            state.old_ear_detection_status, statuses
+                        );
+                        let _ = tx.send(AACPEvent::EarDetection(
+                            state.old_ear_detection_status.clone(),
+                            statuses,
+                        ));
+                    }
+                    info!(
+                        "Received Ear Detection Status: {:?}",
+                        state.ear_detection_status
+                    );
+                    rearm
+                };
+                if rearm_heart_rate {
+                    let manager = self.clone();
+                    self.runtime.spawn(async move {
+                        if let Err(e) = manager.rearm_heart_rate().await {
+                            warn!("Heart rate re-arm failed after earbud reinsertion: {}", e);
+                        }
+                    });
                 }
-                info!(
-                    "Received Ear Detection Status: {:?}",
-                    state.ear_detection_status
-                );
             }
             opcodes::CONVERSATION_AWARENESS => {
                 if packet.len() == 10 {
@@ -1006,6 +1313,10 @@ impl AACPManager {
         let data = [0xFF, 0xFF, 0xFF, 0xFF];
         let packet = [opcode.as_slice(), data.as_slice()].concat();
         self.send_data_packet(&packet).await
+    }
+
+    pub async fn send_bud_role_request(&self) -> Result<()> {
+        self.send_data_packet(&[opcodes::BUD_ROLE_REQUEST, 0x00]).await
     }
 
     pub async fn send_set_feature_flags_packet(&self) -> Result<()> {
@@ -1323,6 +1634,15 @@ async fn recv_thread(manager: AACPManager, sp: Arc<SeqPacket>) {
     {
         let mut state = manager.state.lock().await;
         state.sender = None;
+        let was_monitoring = state.heart_rate_status != HeartRateStatus::Inactive;
+        state.heart_rate_status = HeartRateStatus::Inactive;
+        state.heart_rate_generation = state.heart_rate_generation.wrapping_add(1);
+        state.heart_rate_decoder.reset();
+        state.buddy_sequence = 0;
+        state.primary_bud = None;
+        if was_monitoring && let Some(ref tx) = state.event_tx {
+            let _ = tx.send(AACPEvent::HeartRate(HeartRateStatus::Inactive));
+        }
     }
     manager.disarm_hires_mic().await;
 }
@@ -1348,6 +1668,81 @@ async fn send_thread(mut rx: mpsc::Receiver<Vec<u8>>, sp: Arc<SeqPacket>) {
         }
     }
     info!("Send thread finished.");
+}
+
+fn has_earbud_in_ear(statuses: &[EarDetectionStatus]) -> bool {
+    statuses.contains(&EarDetectionStatus::InEar)
+}
+
+/// The sensor stream stops after both buds leave the ear. Re-arm it when at
+/// least one bud comes back, but not on the initial ear report after connect.
+fn should_rearm_heart_rate(
+    old_statuses: &[EarDetectionStatus],
+    new_statuses: &[EarDetectionStatus],
+    heart_rate_status: HeartRateStatus,
+) -> bool {
+    heart_rate_status != HeartRateStatus::Inactive
+        && !old_statuses.is_empty()
+        && !has_earbud_in_ear(old_statuses)
+        && has_earbud_in_ear(new_statuses)
+}
+
+fn interval_configuration(interval: Duration) -> [u8; 5] {
+    let micros = interval.as_micros().min(u32::MAX as u128) as u32;
+    let bytes = micros.to_le_bytes();
+    [0x01, bytes[0], bytes[1], bytes[2], bytes[3]]
+}
+
+fn push_varint(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+fn push_varint_field(out: &mut Vec<u8>, field: u32, value: u64) {
+    push_varint(out, ((field as u64) << 3) | 0);
+    push_varint(out, value);
+}
+
+fn push_bytes_field(out: &mut Vec<u8>, field: u32, bytes: &[u8]) {
+    push_varint(out, ((field as u64) << 3) | 2);
+    push_varint(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+/// Builds the AACP data portion (without the 4-byte AACP header) for an
+/// RTBuddy SensorDataWX service-settings command. The top-level field 2 = 2 is
+/// present on the confirmed heart-rate start frame for newer firmware.
+pub(crate) fn build_sensor_service_setting_data(
+    sequence: u32,
+    service: u8,
+    configuration: &[u8],
+) -> Vec<u8> {
+    let mut setting = Vec::new();
+    push_varint_field(&mut setting, 1, service as u64);
+    push_varint_field(&mut setting, 2, 2);
+    push_bytes_field(&mut setting, 3, configuration);
+
+    let mut body = Vec::new();
+    push_varint_field(&mut body, 1, sequence as u64);
+    push_varint_field(&mut body, 2, 2);
+    push_bytes_field(&mut body, 8, &setting);
+
+    let mut data = Vec::with_capacity(8 + body.len());
+    data.push(opcodes::BUDDY_COMMAND);
+    data.push(0x00);
+    data.extend_from_slice(&RTBUDDY_DESCRIPTOR_SENSOR_DATA_WX.to_le_bytes());
+    data.extend_from_slice(&(body.len() as u16).to_le_bytes());
+    data.extend_from_slice(&body);
+    data
 }
 
 /// Parses a Battery Info payload (starting at the opcode byte). Returns `None`
@@ -1495,6 +1890,20 @@ mod packet_tests {
         let (tx, rx) = mpsc::unbounded_channel();
         manager.set_event_channel(tx).await;
         (manager, rx)
+    }
+
+    async fn next_event(rx: &mut mpsc::UnboundedReceiver<AACPEvent>) -> AACPEvent {
+        tokio::time::timeout(Duration::from_secs(4), rx.recv())
+            .await
+            .expect("timed out waiting for AACP event")
+            .expect("event channel closed")
+    }
+
+    async fn next_sent(sent: &mut mpsc::Receiver<Vec<u8>>) -> Vec<u8> {
+        tokio::time::timeout(Duration::from_secs(4), sent.recv())
+            .await
+            .expect("timed out waiting for sent packet")
+            .expect("sent channel closed")
     }
 
     #[tokio::test]
@@ -1652,5 +2061,312 @@ mod packet_tests {
         body.extend_from_slice(b"..SetOwnershipToFalse..");
         m.receive_packet(&packet(0x11, &body)).await;
         assert!(matches!(rx.try_recv(), Ok(AACPEvent::OwnershipToFalseRequest)));
+    }
+
+    fn buddy_packet(body: &[u8]) -> Vec<u8> {
+        let mut packet = HEADER_BYTES.to_vec();
+        packet.push(opcodes::BUDDY_COMMAND);
+        packet.push(0x00);
+        packet.extend_from_slice(&RTBUDDY_DESCRIPTOR_SENSOR_DATA_WX.to_le_bytes());
+        packet.extend_from_slice(&(body.len() as u16).to_le_bytes());
+        packet.extend_from_slice(body);
+        packet
+    }
+
+    fn sensor_data_with_command(seq: u32, service: u8, payload: &[u8]) -> Vec<u8> {
+        let mut command = Vec::new();
+        push_varint_field(&mut command, 1, service as u64);
+        push_bytes_field(&mut command, 3, payload);
+        let mut body = Vec::new();
+        push_varint_field(&mut body, 1, seq as u64);
+        push_varint_field(&mut body, 2, 3); // live log type
+        push_bytes_field(&mut body, 7, &command);
+        buddy_packet(&body)
+    }
+
+    fn expected_heart_rate_frame(sequence: u32, service: u8, interval: Duration) -> Vec<u8> {
+        [
+            HEADER_BYTES.as_slice(),
+            build_sensor_service_setting_data(
+                sequence,
+                service,
+                &interval_configuration(interval),
+            )
+            .as_slice(),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn heart_rate_settings_use_expected_service_and_frames() {
+        assert_eq!(
+            interval_configuration(Duration::from_secs(1)),
+            [0x01, 0x40, 0x42, 0x0f, 0x00]
+        );
+        assert_eq!(interval_configuration(Duration::ZERO), [0x01, 0, 0, 0, 0]);
+
+        let frame = build_sensor_service_setting_data(
+            0,
+            84,
+            &interval_configuration(Duration::from_secs(1)),
+        );
+        assert_eq!(
+            frame,
+            hex::decode("170000001000110008001002420b085410021a050140420f00").unwrap()
+        );
+        // Control frames contain a 5-byte configuration, never an 18-byte HR sample.
+        let full = [HEADER_BYTES.as_slice(), frame.as_slice()].concat();
+        assert!(HeartRateDecoder::new().feed(&full).is_empty());
+    }
+
+    #[test]
+    fn rearms_heart_rate_only_when_a_bud_returns_after_all_left_the_ear() {
+        let out = [EarDetectionStatus::OutOfEar; 2];
+        let case = [EarDetectionStatus::InCase; 2];
+        let mixed_out = [EarDetectionStatus::InEar, EarDetectionStatus::OutOfEar];
+        let in_ear = [EarDetectionStatus::InEar; 2];
+        let active = HeartRateStatus::Active(80);
+
+        assert!(should_rearm_heart_rate(&out, &in_ear, active));
+        assert!(should_rearm_heart_rate(&case, &in_ear, active));
+        assert!(should_rearm_heart_rate(
+            &out,
+            &[EarDetectionStatus::InEar, EarDetectionStatus::InCase],
+            HeartRateStatus::Waiting
+        ));
+        // Not on the initial report, while one bud stayed in, or after removal.
+        assert!(!should_rearm_heart_rate(&[], &in_ear, active));
+        assert!(!should_rearm_heart_rate(&mixed_out, &in_ear, active));
+        assert!(!should_rearm_heart_rate(&in_ear, &out, active));
+        // Monitoring disabled must stay disabled.
+        assert!(!should_rearm_heart_rate(
+            &out,
+            &in_ear,
+            HeartRateStatus::Inactive
+        ));
+    }
+
+    #[tokio::test]
+    async fn reinserting_earbuds_rearms_heart_rate_stream() {
+        let (m, mut events) = manager_with_events().await;
+        let (tx, mut sent) = mpsc::channel(32);
+        {
+            let mut state = m.state.lock().await;
+            state.sender = Some(tx);
+            state.heart_rate_status = HeartRateStatus::Active(80);
+        }
+        let generation_before = m.state.lock().await.heart_rate_generation;
+
+        // Initial in-ear report after connect must not restart the stream.
+        m.receive_packet(&packet(0x06, &[0x00, 0x00, 0x00])).await;
+        assert!(matches!(
+            next_event(&mut events).await,
+            AACPEvent::EarDetection(_, new) if new == vec![EarDetectionStatus::InEar; 2]
+        ));
+        sleep(Duration::from_millis(50)).await;
+        assert!(sent.try_recv().is_err());
+
+        // Taking both buds out stops firmware reporting; no re-arm yet.
+        m.receive_packet(&packet(0x06, &[0x00, 0x01, 0x01])).await;
+        let removed = next_event(&mut events).await;
+        assert!(matches!(
+            removed,
+            AACPEvent::EarDetection(old, new)
+                if old == vec![EarDetectionStatus::InEar; 2]
+                    && new == vec![EarDetectionStatus::OutOfEar; 2]
+        ));
+        assert!(sent.try_recv().is_err());
+
+        // Reinserting a bud resets the stream and mirrors the toggle off/on
+        // sequence before waiting for fresh readings.
+        m.receive_packet(&packet(0x06, &[0x00, 0x00, 0x00])).await;
+        assert!(matches!(
+            next_event(&mut events).await,
+            AACPEvent::EarDetection(_, new) if new == vec![EarDetectionStatus::InEar; 2]
+        ));
+        assert!(matches!(
+            next_event(&mut events).await,
+            AACPEvent::HeartRate(HeartRateStatus::Waiting)
+        ));
+
+        assert_eq!(
+            next_sent(&mut sent).await,
+            expected_heart_rate_frame(0, SENSOR_SERVICE_HEARTRATE_COMMAND, Duration::ZERO)
+        );
+        assert_eq!(
+            next_sent(&mut sent).await,
+            expected_heart_rate_frame(1, SENSOR_SERVICE_HEARTRATE, Duration::ZERO)
+        );
+        assert_eq!(next_sent(&mut sent).await, HEART_RATE_CONNECT_SERVICE_0);
+        assert_eq!(next_sent(&mut sent).await, HEART_RATE_CAPABILITIES_SERVICE_0);
+        assert_eq!(next_sent(&mut sent).await, HEART_RATE_CONNECT_SERVICE_4);
+        assert_eq!(next_sent(&mut sent).await, HEART_RATE_CAPABILITIES_SERVICE_4);
+        assert_eq!(
+            next_sent(&mut sent).await,
+            [
+                HEADER_BYTES.as_slice(),
+                &[opcodes::CONTROL_COMMAND, 0x00, 0x30, 0x01, 0x00, 0x00, 0x00],
+            ]
+            .concat()
+        );
+        assert_eq!(
+            next_sent(&mut sent).await,
+            expected_heart_rate_frame(2, SENSOR_SERVICE_HEARTRATE_COMMAND, Duration::from_secs(1))
+        );
+        assert_eq!(
+            next_sent(&mut sent).await,
+            expected_heart_rate_frame(3, SENSOR_SERVICE_HEARTRATE, Duration::from_secs(1))
+        );
+
+        let state = m.state.lock().await;
+        assert_eq!(state.heart_rate_status, HeartRateStatus::Waiting);
+        assert!(state.heart_rate_generation > generation_before);
+    }
+
+    #[tokio::test]
+    async fn start_and_stop_heart_rate_send_rtbuddy_settings() {
+        let (m, mut rx) = manager_with_events().await;
+        let (tx, mut sent) = mpsc::channel(16);
+        m.state.lock().await.sender = Some(tx);
+
+        m.start_heart_rate().await.unwrap();
+        assert_eq!(sent.recv().await.unwrap(), HEART_RATE_CONNECT_SERVICE_0);
+        assert_eq!(sent.recv().await.unwrap(), HEART_RATE_CAPABILITIES_SERVICE_0);
+        assert_eq!(sent.recv().await.unwrap(), HEART_RATE_CONNECT_SERVICE_4);
+        assert_eq!(sent.recv().await.unwrap(), HEART_RATE_CAPABILITIES_SERVICE_4);
+        assert_eq!(
+            sent.recv().await.unwrap(),
+            [
+                HEADER_BYTES.as_slice(),
+                &[opcodes::CONTROL_COMMAND, 0x00, 0x30, 0x01, 0x00, 0x00, 0x00],
+            ]
+            .concat()
+        );
+        assert_eq!(
+            sent.recv().await.unwrap(),
+            expected_heart_rate_frame(0, SENSOR_SERVICE_HEARTRATE_COMMAND, Duration::from_secs(1))
+        );
+        assert_eq!(
+            sent.recv().await.unwrap(),
+            expected_heart_rate_frame(1, SENSOR_SERVICE_HEARTRATE, Duration::from_secs(1))
+        );
+        assert_eq!(m.state.lock().await.heart_rate_status, HeartRateStatus::Waiting);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AACPEvent::HeartRate(HeartRateStatus::Waiting))
+        ));
+
+        m.stop_heart_rate().await.unwrap();
+        assert_eq!(
+            sent.recv().await.unwrap(),
+            expected_heart_rate_frame(2, SENSOR_SERVICE_HEARTRATE_COMMAND, Duration::ZERO)
+        );
+        assert_eq!(
+            sent.recv().await.unwrap(),
+            expected_heart_rate_frame(3, SENSOR_SERVICE_HEARTRATE, Duration::ZERO)
+        );
+        assert_eq!(m.state.lock().await.heart_rate_status, HeartRateStatus::Inactive);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AACPEvent::HeartRate(HeartRateStatus::Inactive))
+        ));
+    }
+
+    #[tokio::test]
+    async fn heart_rate_packet_updates_state_and_emits_event() {
+        let (m, mut rx) = manager_with_events().await;
+        m.state.lock().await.heart_rate_status = HeartRateStatus::Waiting;
+        let mut payload = [0u8; 18];
+        payload[1] = 72;
+        payload[2] = 0xb0;
+        payload[15..18].copy_from_slice(&[0x10, 0x00, 0x00]);
+        m.receive_packet(&sensor_data_with_command(7, SENSOR_SERVICE_HEARTRATE, &payload))
+            .await;
+        assert_eq!(
+            m.state.lock().await.heart_rate_status,
+            HeartRateStatus::Active(72)
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AACPEvent::HeartRate(HeartRateStatus::Active(72)))
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AACPEvent::HeartRateReading(HrSample { bpm: 72, confidence: 0xb0 }))
+        ));
+
+        // HEARTRATEv2 with an unknown status trailer is ignored.
+        payload[1] = 88;
+        payload[17] = 1;
+        m.receive_packet(&sensor_data_with_command(8, 20, &payload)).await;
+        assert_eq!(
+            m.state.lock().await.heart_rate_status,
+            HeartRateStatus::Active(72)
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Wrong payload size is ignored too.
+        payload[17] = 0;
+        m.receive_packet(&sensor_data_with_command(
+            9,
+            SENSOR_SERVICE_HEARTRATE,
+            &payload[..17],
+        ))
+        .await;
+        assert!(rx.try_recv().is_err());
+
+        // HEARTRATEv2 with a valid payload is accepted.
+        payload[1] = 91;
+        m.receive_packet(&sensor_data_with_command(10, 20, &payload)).await;
+        assert_eq!(
+            m.state.lock().await.heart_rate_status,
+            HeartRateStatus::Active(91)
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AACPEvent::HeartRate(HeartRateStatus::Active(91)))
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AACPEvent::HeartRateReading(HrSample { bpm: 91, confidence: 0xb0 }))
+        ));
+    }
+
+    #[tokio::test]
+    async fn malformed_rtbuddy_frames_do_not_crash() {
+        let (m, mut rx) = manager_with_events().await;
+        m.state.lock().await.heart_rate_status = HeartRateStatus::Waiting;
+        let mut short = HEADER_BYTES.to_vec();
+        short.extend_from_slice(&[opcodes::BUDDY_COMMAND, 0x00, 0x00]);
+        m.receive_packet(&short).await;
+        let mut truncated = buddy_packet(&[0x08, 0x01]);
+        truncated.truncate(13);
+        m.receive_packet(&truncated).await;
+        let mut bad_proto = buddy_packet(&[0xff, 0xff, 0xff, 0xff, 0xff]);
+        m.receive_packet(&bad_proto).await;
+        bad_proto.truncate(12);
+        m.receive_packet(&bad_proto).await;
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            m.state.lock().await.heart_rate_status,
+            HeartRateStatus::Waiting
+        );
+    }
+
+    #[tokio::test]
+    async fn bud_role_tracks_primary_bud() {
+        let (m, mut rx) = manager_with_events().await;
+        m.receive_packet(&packet(0x08, &[0x00, 0x02, 0x00, 0x00])).await; // right primary
+        assert_eq!(m.state.lock().await.primary_bud, Some(BudSide::Right));
+        assert!(matches!(rx.try_recv(), Ok(AACPEvent::BudRole(BudSide::Right))));
+
+        m.receive_packet(&packet(0x08, &[0x00, 0x01, 0x00, 0x00])).await; // left primary
+        assert_eq!(m.state.lock().await.primary_bud, Some(BudSide::Left));
+        assert!(matches!(rx.try_recv(), Ok(AACPEvent::BudRole(BudSide::Left))));
+
+        m.receive_packet(&packet(0x08, &[0x00, 0x03, 0x00, 0x00])).await; // unknown role ignored
+        m.receive_packet(&packet(0x08, &[])).await; // short ignored
+        assert_eq!(m.state.lock().await.primary_bud, Some(BudSide::Left));
+        assert!(rx.try_recv().is_err());
     }
 }

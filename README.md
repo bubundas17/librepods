@@ -6,13 +6,15 @@ My changes focus on the [Rust desktop app](linux-rust/README.md). Thanks to the 
 
 [Feature availability](#feature-availability) · [Build and install](linux-rust/README.md#build-and-install) · [Microphone setup](linux-rust/README.md#high-resolution-airpods-microphone) · [Hearing and transparency](linux-rust/README.md#hearing-and-transparency-controls)
 
-![LibrePods Audio tab in dark mode with earbud and case battery levels, noise control modes, Conversation Awareness and Personalized Volume](linux-rust/screenshots/audio.png)
+![LibrePods Audio tab in dark mode with ear status, earbud and case battery levels, noise control modes, live heart-rate graph and CSV export](linux-rust/screenshots/audio.png)
 
 ## What's new in this fork
 
 - **Desktop controls.** Use the redesigned sidebar, launcher and battery tray icon. A single press now toggles playback alongside the existing double and triple press actions.
 - **High-resolution microphone.** Select the input named after your AirPods and keep stereo playback while recording. This builds on [LibrePods PR #655](https://github.com/librepods-org/librepods/pull/655).
 - **Device settings.** Adjust press timing, swipe length, tone volume and Adaptive Audio strength. Customize transparency separately for each ear.
+- **Heart rate monitoring.** Stream heart rate readings from supported AirPods in the **Audio** tab, view live and historical graphs, export any time range to CSV, keep a local SQLite log, and automatically resume monitoring after restarts, reconnects, and taking both earbuds out and putting them back in.
+- **Per-ear status.** The overview names which bud is in ear or out, and smoothly animates the matching earbud in the illustration.
 - **Bluetooth settings.** Apple Vendor ID spoofing is available in the app. Changing it restarts Bluetooth and affects all devices on the computer.
 
 ## Feature availability
@@ -26,6 +28,7 @@ This compares the [official LibrePods Linux Rust app](https://github.com/librepo
 | Feature | ⚪ Official Linux | This Linux fork | ⚪ Official Android |
 | --- | --- | --- | --- |
 | Listening modes, ear detection, battery levels and renaming | ✅ Available | ✅ Available | ✅ Available |
+| Per-ear ear status and animated earbud illustration | ❌ No | ✅ **Available** | ❓ Unconfirmed |
 | Automatic connection to paired AirPods | ✅ Available | ✅ Available | ✅ Available |
 | Conversation Awareness and Personalized Volume | ✅ Available | ✅ Available | ✅ Available |
 | Allow Off listening mode | ✅ Available | ✅ Available | ✅ Available |
@@ -41,7 +44,7 @@ This compares the [official LibrePods Linux Rust app](https://github.com/librepo
 | Two-device Bluetooth multipoint | 🔒 Conditional | ❓ Unconfirmed | 🔒 Conditional |
 | High-resolution microphone with stereo playback | 🧪 [Experimental PR](https://github.com/librepods-org/librepods/pull/655) | ✅ **Verified on AirPods Pro 3** | 🧪 Experimental recorder |
 | Head gestures for calls | ❌ No | ❌ No | ✅ Available |
-| Heart rate monitoring | ❌ No | ❌ No | 🧪 Experimental |
+| Heart rate monitoring, local history, CSV export and automatic re-arm | ❌ No | ✅ **Available** | 🧪 Experimental |
 | Head-tracked spatial audio and Find My | ❓ Unconfirmed | ❌ No | ❓ Unconfirmed |
 
 The older [Qt app and hearing script](https://github.com/librepods-org/librepods/blob/89356c08cea3db0b6b54792d9329d09a87cc85fa/linux/README.md#hearing-aid) are separate from the Rust app. This fork puts the hearing controls in the desktop window. The [official Rust stem handler](https://github.com/librepods-org/librepods/blob/672e65ad36eebf21ff1c1a508066f9197ee56d17/linux-rust/src/devices/airpods.rs#L353) already handles track skipping.
@@ -66,13 +69,13 @@ See [microphone setup](linux-rust/README.md#high-resolution-airpods-microphone) 
 
 ## Screenshots
 
-The desktop app has three tabs. **Audio** shows battery levels and listening modes. **Controls** groups gestures and accessibility settings. **Hearing** includes an eight-band transparency equalizer with separate left and right controls, linked edits, and Apply and Revert buttons. The layout adapts to narrow windows and follows the desktop theme.
+The desktop app has three tabs. **Audio** shows per-ear status, battery levels, listening modes, live heart-rate monitoring and CSV export. **Controls** groups press, swipe and accessibility settings. **Hearing** includes an eight-band transparency equalizer with separate left and right controls, linked edits, and Apply and Revert buttons. The layout adapts to narrow windows and follows the desktop theme.
 
 | [Controls](linux-rust/screenshots/controls.png) | [Hearing](linux-rust/screenshots/hearing.png) |
 | --- | --- |
-| ![Press speed, swipe length and press-and-hold listening modes](linux-rust/screenshots/controls.png) | ![Light theme showing the eight-band transparency equalizer and left and right ear controls](linux-rust/screenshots/hearing.png) |
+| ![Press speed, swipe length, tone volume and audio accessibility settings](linux-rust/screenshots/controls.png) | ![Dark theme showing the eight-band transparency equalizer and left and right ear controls](linux-rust/screenshots/hearing.png) |
 
-Screenshots show the Linux app with sample device data. Select an image to see it at full size.
+Screenshots show the Linux app with a connected AirPods Pro and live readings. Select an image to see it at full size.
 
 ## Other versions
 
