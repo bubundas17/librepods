@@ -15,7 +15,7 @@ My changes focus on the [Rust desktop app](linux-rust/README.md). Thanks to the 
 - **Device settings.** Adjust press timing, swipe length, tone volume and Adaptive Audio strength. Customize transparency separately for each ear.
 - **Heart rate monitoring.** Stream heart rate readings from supported AirPods in the **Audio** tab, view live and historical graphs, export any time range to CSV, keep a local SQLite log, and automatically resume monitoring after restarts, reconnects, and taking both earbuds out and putting them back in.
 - **Per-ear status.** The overview names which bud is in ear or out, and smoothly animates the matching earbud in the illustration.
-- **Bluetooth settings.** Apple Vendor ID spoofing is available in the app. Changing it restarts Bluetooth and affects all devices on the computer.
+- **Bluetooth settings.** Apple Vendor ID spoofing is available in the app, and two-device Bluetooth multipoint works with it enabled. Changing it restarts Bluetooth and affects all devices on the computer.
 
 ## Feature availability
 
@@ -41,7 +41,7 @@ This compares the [official LibrePods Linux Rust app](https://github.com/librepo
 | Custom Transparency, Conversation Boost and per-ear adjustments | ❌ No | 🔒 **Conditional** | 🔒 Conditional |
 | Hearing Aid and audiogram adjustments | ❌ No | 🔒 **Conditional** | 🔒 Conditional |
 | Apple Vendor ID spoofing | Manual BlueZ configuration | ✅ **Optional in Settings** | 🔒 Conditional |
-| Two-device Bluetooth multipoint | 🔒 Conditional | ❓ Unconfirmed | 🔒 Conditional |
+| Two-device Bluetooth multipoint | 🔒 Conditional | ✅ **Verified with Apple Vendor ID spoofing** | 🔒 Conditional |
 | High-resolution microphone with stereo playback | 🧪 [Experimental PR](https://github.com/librepods-org/librepods/pull/655) | ✅ **Verified on AirPods Pro 3** | 🧪 Experimental recorder |
 | Head gestures for calls | ❌ No | ❌ No | ✅ Available |
 | Heart rate monitoring, local history, CSV export and automatic re-arm | ❌ No | ✅ **Available** | 🧪 Experimental |
@@ -51,7 +51,7 @@ The older [Qt app and hearing script](https://github.com/librepods-org/librepods
 
 ### What’s enabled on my Linux setup
 
-I verified that the high-resolution microphone works while stereo playback stays active on my AirPods Pro 3 with PipeWire. Installing the fork keeps your existing preferences.
+I verified that the high-resolution microphone works while stereo playback stays active on my AirPods Pro 3 with PipeWire, and that two-device Bluetooth multipoint works with Apple Vendor ID spoofing enabled. Installing the fork keeps your existing preferences.
 
 | Setting | Fresh install | My setup |
 | --- | --- | --- |
@@ -63,6 +63,7 @@ I verified that the high-resolution microphone works while stereo playback stays
 | Pause Conversation Awareness during recording | ⚪ Off | ⚪ Off |
 | Low battery notifications | ✅ On | ✅ On |
 | Apple Vendor ID spoofing | Uses the existing BlueZ configuration | ✅ On |
+| Two-device Bluetooth multipoint | Requires Apple Vendor ID spoofing | ✅ Verified |
 | Hearing Aid | Uses the existing AirPods setting | ⚪ Off, unenrolled |
 
 See [microphone setup](linux-rust/README.md#high-resolution-airpods-microphone) for PipeWire requirements. If the AirPods refuse a settings request, see [Hearing and Transparency](linux-rust/README.md#hearing-and-transparency-controls). Opening that tab reads settings. It does not enable Hearing Aid.

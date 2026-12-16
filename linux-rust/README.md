@@ -143,7 +143,8 @@ does not perform a hearing test.
 Open **Settings → Bluetooth (advanced) → Apple Vendor ID spoofing** to
 change how the computer identifies itself to Bluetooth devices. This
 requires administrator authorization and restarts Bluetooth. It affects
-all paired devices, and some may need to be paired again.
+all paired devices, and some may need to be paired again. With spoofing
+enabled, two-device Bluetooth multipoint works.
 
 ## Icon assets
 
