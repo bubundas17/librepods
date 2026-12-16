@@ -133,6 +133,9 @@ pub struct App {
     system_dark: Option<bool>,
     /// Bluetooth adapter state: `Some(false)` = off or no adapter, `None` = not known yet.
     bluetooth_on: Option<bool>,
+    /// Requested Bluetooth power state while the change is in progress.
+    bluetooth_pending: Option<bool>,
+    bluetooth_error: Option<String>,
     advanced: Option<crate::ui::advanced::AdvancedUi>,
     general_pending: bool,
     general_message: Option<String>,
@@ -254,6 +257,8 @@ pub enum Message {
     StartPairing,
     SystemDarkChanged(bool),
     BluetoothPowered(bool),
+    BluetoothToggle(bool),
+    BluetoothToggleFinished(Result<bool, String>),
     PairingFinished(Result<String, String>),
 }
 
@@ -431,6 +436,8 @@ impl App {
                 hires_pending: false,
                 hires_error: None,
                 bluetooth_on: None,
+                bluetooth_pending: None,
+                bluetooth_error: None,
                 heart_rate_enabled: crate::utils::load_heart_rate_enabled(),
                 heart_rate_store: HeartRateStore::open(),
                 heart_rate_live: HashMap::new(),
@@ -863,6 +870,31 @@ impl App {
             Message::Ignore => Task::none(),
             Message::BluetoothPowered(on) => {
                 self.bluetooth_on = Some(on);
+                Task::none()
+            }
+            Message::BluetoothToggle(on) => {
+                if self.bluetooth_pending.is_some() || self.bluetooth_on.is_none() {
+                    return Task::none();
+                }
+                self.bluetooth_pending = Some(on);
+                self.bluetooth_error = None;
+                Task::perform(
+                    async move {
+                        crate::bluetooth::discovery::set_bluetooth_powered(on).await?;
+                        Ok(on)
+                    },
+                    Message::BluetoothToggleFinished,
+                )
+            }
+            Message::BluetoothToggleFinished(result) => {
+                self.bluetooth_pending = None;
+                match result {
+                    Ok(on) => {
+                        self.bluetooth_on = Some(on);
+                        self.bluetooth_error = None;
+                    }
+                    Err(error) => self.bluetooth_error = Some(error),
+                }
                 Task::none()
             }
             Message::SystemDarkChanged(dark) => {
@@ -1967,13 +1999,39 @@ impl App {
         } else { "Checking microphone…".to_string() };
         column![
 
-            components::section("General", vec![
-                components::setting_row(
+            components::section("General", {
+                let control = toggler(self.bluetooth_on.unwrap_or(false))
+                    .style(crate::ui::components::switch)
+                    .size(22);
+                let control = if self.bluetooth_pending.is_some() || self.bluetooth_on.is_none() {
+                    control
+                } else {
+                    control.on_toggle(Message::BluetoothToggle)
+                };
+                let subtitle = match self.bluetooth_pending {
+                    Some(true) => "Turning Bluetooth on…".to_string(),
+                    Some(false) => "Turning Bluetooth off…".to_string(),
+                    None => "Turn the Bluetooth adapter on or off. AirPods audio stops while Bluetooth is off.".to_string(),
+                };
+                let mut rows = vec![wide_row(compact, "Bluetooth", Some(subtitle), control.into())];
+                if let Some(error) = &self.bluetooth_error {
+                    rows.push(
+                        container(
+                            text(error.clone()).size(12).style(|theme: &Theme| text::Style {
+                                color: Some(theme.extended_palette().danger.base.color),
+                            }),
+                        )
+                        .padding([0, 16])
+                        .into(),
+                    );
+                }
+                rows.push(components::setting_row(
                     "Start on login",
                     Some("Launch LibrePods minimized to the tray when you log in.".to_string()),
                     toggler(self.start_on_login).style(crate::ui::components::switch).on_toggle(Message::StartOnLoginChanged).size(22),
-                ),
-            ]),
+                ));
+                rows
+            }),
             components::section("Appearance", vec![
                 wide_row(
                     compact,

@@ -138,6 +138,12 @@ Turning on Hearing Aid disables custom transparency. LibrePods can turn
 Hearing Aid off again, but it cannot undo the initial enrollment. The app
 does not perform a hearing test.
 
+## Bluetooth power
+
+Use the **Bluetooth** switch in **Settings → General** to turn the Bluetooth
+adapter on or off. Turning it off disconnects AirPods and stops audio until
+Bluetooth is turned back on.
+
 ## Apple Vendor ID spoofing
 
 Open **Settings → Bluetooth (advanced) → Apple Vendor ID spoofing** to

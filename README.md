@@ -15,7 +15,7 @@ My changes focus on the [Rust desktop app](linux-rust/README.md). Thanks to the 
 - **Device settings.** Adjust press timing, swipe length, tone volume and Adaptive Audio strength. Customize transparency separately for each ear.
 - **Heart rate monitoring.** Stream heart rate readings from supported AirPods in the **Audio** tab, view live and historical graphs, export any time range to CSV, keep a local SQLite log, and automatically resume monitoring after restarts, reconnects, and taking both earbuds out and putting them back in.
 - **Per-ear status.** The overview names which bud is in ear or out, and smoothly animates the matching earbud in the illustration.
-- **Bluetooth settings.** Apple Vendor ID spoofing is available in the app, and two-device Bluetooth multipoint works with it enabled. Changing it restarts Bluetooth and affects all devices on the computer.
+- **Bluetooth settings.** A switch in Settings turns Bluetooth on or off, and Apple Vendor ID spoofing is available in the app. Two-device Bluetooth multipoint works with spoofing enabled. Changing the Vendor ID restarts Bluetooth and affects all devices on the computer.
 
 ## Feature availability
 

@@ -92,6 +92,54 @@ pub(crate) async fn wait_for_powered_adapter(session: &bluer::Session) -> Adapte
     }
 }
 
+/// Turns the default Bluetooth adapter on or off.
+///
+/// Desktops such as KDE Plasma and COSMIC turn Bluetooth off by soft-blocking
+/// the radio through rfkill. BlueZ cannot power the adapter on until that block
+/// is cleared, so unblock it first and give BlueZ a moment to update.
+pub(crate) async fn set_bluetooth_powered(on: bool) -> Result<(), String> {
+    let session = bluer::Session::new()
+        .await
+        .map_err(|e| format!("Can't reach Bluetooth: {e}"))?;
+    let adapter = session
+        .default_adapter()
+        .await
+        .map_err(|_| "No Bluetooth adapter found".to_string())?;
+
+    if on {
+        if let Err(e) = tokio::process::Command::new("rfkill")
+            .args(["unblock", "bluetooth"])
+            .status()
+            .await
+        {
+            debug!("Could not run rfkill to unblock Bluetooth: {e}");
+        }
+        for attempt in 0..10 {
+            if adapter.is_powered().await.unwrap_or(false) {
+                return Ok(());
+            }
+            match adapter.set_powered(true).await {
+                Ok(()) => return Ok(()),
+                Err(e) if attempt == 9 => {
+                    return Err(format!("Couldn't turn Bluetooth on: {e}"));
+                }
+                Err(_) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    if adapter.is_powered().await.unwrap_or(false) {
+        adapter
+            .set_powered(false)
+            .await
+            .map_err(|e| format!("Couldn't turn Bluetooth off: {e}"))?;
+    }
+    Ok(())
+}
+
 /// Connects a paired device (e.g. AirPods that are currently with an iPhone).
 /// Uses BlueZ's Device1.Connect, falling back to `bluetoothctl connect`, which
 /// some setups need. Returns a short, user-facing error.
